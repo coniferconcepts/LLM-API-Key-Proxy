@@ -142,21 +142,22 @@ def terminal_completion_error_response(
     if response is None:
         status = 502
         content = {"detail": public_error_detail(status)}
-    elif isinstance(response, dict) and isinstance(response.get("error"), dict):
-        error = response["error"]
+    elif isinstance(response, dict) and "error" in response:
+        # Any error payload is terminal, including malformed ones (string errors).
+        error = response["error"] if isinstance(response["error"], dict) else {}
+        status = error.get("status")
         classification = classify_credential_failure("proxy_all_credentials_exhausted")
         if (
             error.get("type") == classification.error_type
             and error.get("code") == classification.code
-            and error.get("status") == classification.status
+            and type(status) is int
+            and status == classification.status
         ):
-            status = classification.status
             content = response
         else:
-            status = error.get("status")
             if error.get("type") == "proxy_timeout":
                 status = 504
-            elif not isinstance(status, int) or status not in {500, 502, 503, 504}:
+            elif type(status) is not int or status not in {500, 502, 503, 504}:
                 status = 502
             content = {"detail": public_error_detail(status)}
     else:

@@ -48,19 +48,34 @@ def _exhausted_result() -> dict[str, Any]:
     return accumulator.build_client_error_response()
 
 
+def _exhausted_with_status(status: Any) -> dict[str, Any]:
+    result = _exhausted_result()
+    result["error"]["status"] = status
+    return result
+
+
+# Exact statuses: the parent's crash-generated 500 must not satisfy any case.
 CASES = [
-    ("timeout", _timeout_result, {504}),
-    ("empty", lambda: None, {500, 502}),
+    ("timeout", _timeout_result, 504),
+    ("empty", lambda: None, 502),
     (
         "other-error-429",
         lambda: {"error": {"type": "provider_error", "code": "x", "status": 429}},
-        {500, 502, 503, 504},
+        502,
     ),
     (
         "other-error-no-status",
         lambda: {"error": {"type": "provider_error", "message": SECRET_MESSAGE}},
-        {500, 502, 503, 504},
+        502,
     ),
+    (
+        "other-error-503-kept",
+        lambda: {"error": {"type": "provider_error", "code": "x", "status": 503}},
+        503,
+    ),
+    ("exhausted-float-status", lambda: _exhausted_with_status(503.0), 502),
+    ("exhausted-bool-status", lambda: _exhausted_with_status(True), 502),
+    ("string-error", lambda: {"error": SECRET_MESSAGE}, 502),
 ]
 
 
@@ -68,7 +83,9 @@ def _post(module: Any, monkeypatch: Any, result: Any) -> Any:
     async def completion(*_args: Any, **_kwargs: Any) -> Any:
         return result
 
-    with TestClient(module.app, base_url="http://127.0.0.1", raise_server_exceptions=False) as client:
+    with TestClient(
+        module.app, base_url="http://127.0.0.1", raise_server_exceptions=False
+    ) as client:
         monkeypatch.setattr(module.app.state.rotating_client, "acompletion", completion)
         return client.post(
             "/v1/chat/completions",
@@ -82,9 +99,9 @@ def _post(module: Any, monkeypatch: Any, result: Any) -> Any:
 
 
 @pytest.mark.parametrize("raw_logging", [False, True], ids=["plain", "raw-logging"])
-@pytest.mark.parametrize(("name", "make_result", "allowed"), CASES, ids=[c[0] for c in CASES])
+@pytest.mark.parametrize(("name", "make_result", "expected"), CASES, ids=[c[0] for c in CASES])
 def test_nonstream_terminal_error_gets_its_own_allowlisted_status(
-    monkeypatch, tmp_path, raw_logging, name, make_result, allowed
+    monkeypatch, tmp_path, raw_logging, name, make_result, expected
 ) -> None:
     module = _import_proxy_main(monkeypatch, tmp_path, "http://127.0.0.1:2465/v1", safe_mode=False)
     _block_catalog_fetches(monkeypatch)
@@ -95,13 +112,12 @@ def test_nonstream_terminal_error_gets_its_own_allowlisted_status(
 
     response = _post(module, monkeypatch, make_result())
 
-    assert response.status_code in allowed, name
-    assert response.status_code not in {200, 429}
+    assert response.status_code == expected, name
     assert SECRET_MESSAGE not in response.text and SECRET_CREDENTIAL not in response.text
-    assert response.json() == {"detail": public_error_detail(response.status_code)}
+    assert response.json() == {"detail": public_error_detail(expected)}
     if raw_logging:
-        assert _RecordingRawLogger.calls, "raw logger saw no final response"
-        assert _RecordingRawLogger.calls[-1][0] == response.status_code
+        # Exactly one final response, logged with the status and body actually returned.
+        assert _RecordingRawLogger.calls == [(expected, response.json())]
 
 
 def test_exhausted_credentials_response_is_unchanged(monkeypatch, tmp_path) -> None:
