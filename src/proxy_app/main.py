@@ -205,6 +205,7 @@ with _console.status("[dim]Initializing proxy core...", spinner="dots"):
         SYSTEMONE_ROUTE,
         SystemoneError,
         forward_systemone,
+        systemone_error_detail,
         validate_systemone_request,
     )
     from rotator_library.provider_config import (
@@ -1278,7 +1279,7 @@ async def systemone(
     except SystemoneError as error:
         raise HTTPException(
             status_code=error.status,
-            detail=public_error_detail(error.status, code=error.code),
+            detail=systemone_error_detail(error.status, error.code),
         ) from None
     except NoAvailableKeysError as error:
         raise _safe_http_exception(503, "Systemone request", error) from None

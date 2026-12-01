@@ -7,6 +7,7 @@ upstream ``Authorization`` header.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from typing import Any
@@ -24,6 +25,8 @@ SYSTEMONE_MAX_BODY_BYTES = 65_536 * 4
 SYSTEMONE_MAX_QUESTIONS = 64
 SYSTEMONE_MAX_RESPONSE_BYTES = 1_048_576
 _ANSWER_MODELS = frozenset({"clef", "clef:cloud"})
+# Ollama's documented systemone answer: {model, answers{...}, usage{...}}; nothing else.
+_ANSWER_FIELDS = frozenset({"model", "answers", "usage"})
 _REQUEST_FIELDS = frozenset({"model", "state", "questions"})
 _UPSTREAM_ERRORS: dict[int, tuple[int, str]] = {
     400: (400, "systemone_request_invalid"),
@@ -33,6 +36,24 @@ _UPSTREAM_ERRORS: dict[int, tuple[int, str]] = {
     413: (413, "systemone_input_too_large"),
     429: (429, "rate_limited"),
 }
+
+
+_ERROR_MESSAGES = {
+    400: "The request is invalid.",
+    402: "The upstream plan does not allow this request.",
+    403: "The request is not allowed.",
+    413: "The request is too large.",
+    429: "The upstream service rate limited the request.",
+    502: "The upstream service returned an invalid response.",
+    503: "The upstream service is unavailable.",
+    504: "The upstream service timed out.",
+}
+
+
+def systemone_error_detail(status: int, code: str) -> dict[str, Any]:
+    """Public error body for this route; kept apart from the shared proxy error table."""
+    message = _ERROR_MESSAGES.get(status, "The proxy could not complete the request.")
+    return {"type": "systemone_error", "code": code, "status": status, "message": message}
 
 
 class SystemoneError(Exception):
@@ -77,8 +98,16 @@ def _require_clef_answer(body: bytes, credential: str) -> None:
     model = answer.get("model") if isinstance(answer, dict) else None
     if not isinstance(model, str) or model not in _ANSWER_MODELS:
         raise SystemoneError(502, "systemone_identity_mismatch")
-    if "error" in answer or credential.encode() in body:
-        # Never relay an upstream error or an echoed credential as a success.
+    if (
+        not set(answer) <= _ANSWER_FIELDS
+        or not isinstance(answer.get("answers"), dict)
+        or not isinstance(answer.get("usage", {}), dict)
+    ):
+        # Errors, diagnostics and unknown fields are never relayed as a success.
+        raise SystemoneError(502, "upstream_unavailable")
+    decoded = json.dumps(answer, ensure_ascii=False)
+    if credential.encode() in body or credential in decoded:
+        # Catches the key in raw or JSON-escaped form.
         raise SystemoneError(502, "upstream_unavailable")
 
 
@@ -94,6 +123,24 @@ async def _read_capped(response: httpx.Response) -> bytes:
             raise SystemoneError(502, "upstream_unavailable")
         chunks.append(chunk)
     return b"".join(chunks)
+
+
+async def _post_once(
+    http_client: Any, url: str, upstream_body: dict[str, Any], credential: str, deadline: float
+) -> bytes:
+    # Streamed so neither an error body nor an oversized answer is buffered.
+    async with http_client.stream(
+        "POST",
+        url,
+        json=upstream_body,
+        headers={"Authorization": f"Bearer {credential}", "Accept-Encoding": "identity"},
+        timeout=max(1.0, deadline - time.time()),
+        follow_redirects=False,
+    ) as response:
+        if response.status_code != 200:
+            status, code = _UPSTREAM_ERRORS.get(response.status_code, (502, "upstream_unavailable"))
+            raise SystemoneError(status, code)
+        return await _read_capped(response)
 
 
 async def forward_systemone(client: Any, upstream_body: dict[str, Any]) -> bytes:
@@ -114,22 +161,13 @@ async def forward_systemone(client: Any, upstream_body: dict[str, Any]) -> bytes
     )
     try:
         try:
-            # Streamed so neither an error body nor an oversized answer is buffered.
-            async with client.http_client.stream(
-                "POST",
-                url,
-                json=upstream_body,
-                headers={"Authorization": f"Bearer {credential}", "Accept-Encoding": "identity"},
+            # One total budget covers connect, headers and every body read; httpx's own
+            # timeout applies per read only.
+            body = await asyncio.wait_for(
+                _post_once(client.http_client, url, upstream_body, credential, deadline),
                 timeout=max(1.0, deadline - time.time()),
-                follow_redirects=False,
-            ) as response:
-                if response.status_code != 200:
-                    status, code = _UPSTREAM_ERRORS.get(
-                        response.status_code, (502, "upstream_unavailable")
-                    )
-                    raise SystemoneError(status, code)
-                body = await _read_capped(response)
-        except httpx.TimeoutException:
+            )
+        except (httpx.TimeoutException, asyncio.TimeoutError):
             raise SystemoneError(504, "gateway_timeout") from None
         except httpx.HTTPError:
             raise SystemoneError(502, "upstream_unavailable") from None

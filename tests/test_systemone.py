@@ -298,9 +298,11 @@ def test_missing_ollama_cloud_credentials_never_falls_back() -> None:
     assert calls == []
 
 
-def _endless_body(chunks_sent: list[int], chunk: bytes = b"x" * 65_536):
+def _endless_body(chunks_sent: list[int], chunk: bytes = b"x" * 65_536, limit: int = 64):
     async def body():
         while True:
+            if len(chunks_sent) >= limit:
+                raise AssertionError("read far past the cap")
             chunks_sent.append(len(chunk))
             yield chunk
 
@@ -366,6 +368,10 @@ def test_compressed_answer_is_refused_and_identity_is_requested() -> None:
     [
         {**CLEF_ANSWER, "note": f"echo Bearer {FAKE_CREDENTIAL}"},
         {**CLEF_ANSWER, "error": {"message": "upstream failure"}},
+        {"model": "clef", "message": "upstream internal diagnostic"},
+        {"model": "clef", "answers": ["not", "a", "map"]},
+        {**CLEF_ANSWER, "debug": "extra field"},
+        {**CLEF_ANSWER, "usage": "not a map"},
     ],
 )
 def test_clef_answer_carrying_an_error_or_the_credential_is_refused(answer: Any) -> None:
@@ -380,6 +386,60 @@ def test_clef_answer_carrying_an_error_or_the_credential_is_refused(answer: Any)
     assert (error.value.status, error.value.code) == (502, "upstream_unavailable")
     assert FAKE_CREDENTIAL not in str(error.value)
     assert client.usage_manager.successes == []
+
+
+def test_json_escaped_credential_in_an_answer_is_refused() -> None:
+    from rotator_library.systemone import SystemoneError
+
+    escaped = "".join(f"\\u{ord(char):04x}" for char in FAKE_CREDENTIAL)
+    raw = ('{"model":"clef","answers":{"q":{"choice":"' + escaped + '"}}}').encode()
+    assert FAKE_CREDENTIAL.encode() not in raw
+    assert FAKE_CREDENTIAL in json.dumps(json.loads(raw))
+    _calls, handler = _recording_upstream(raw=raw)
+    client = FakeRotatingClient(handler)
+
+    with pytest.raises(SystemoneError) as error:
+        _forward(client, {"model": "clef", "state": "s", "questions": {"q": {}}})
+
+    assert (error.value.status, error.value.code) == (502, "upstream_unavailable")
+    assert client.usage_manager.successes == []
+
+
+def test_slow_drip_answer_is_bounded_by_the_global_timeout() -> None:
+    from rotator_library.systemone import SystemoneError
+
+    drips: list[int] = []
+
+    async def body():
+        # Each read is fast enough for a per-read timeout; only a total budget stops it.
+        while True:
+            if len(drips) >= 20:
+                raise AssertionError("no overall deadline")
+            drips.append(1)
+            yield b" "
+            await asyncio.sleep(0.25)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body())
+
+    client = FakeRotatingClient(handler)
+    client.global_timeout = 1
+    with pytest.raises(SystemoneError) as error:
+        _forward(client, {"model": "clef", "state": "s", "questions": {"q": {}}})
+
+    assert (error.value.status, error.value.code) == (504, "gateway_timeout")
+    assert len(drips) < 10
+    assert client.usage_manager.released == [(FAKE_CREDENTIAL, "ollama_cloud/clef")]
+
+
+@pytest.mark.parametrize("status", [402, 403, 413])
+def test_shared_public_errors_are_unchanged_by_systemone(status: int) -> None:
+    """Systemone keeps its own messages; other routes' sanitized errors stay as before."""
+    from proxy_app.safe_errors import anthropic_error_content, public_error_detail
+
+    fallback = "The proxy could not complete the request."
+    assert public_error_detail(status)["message"] == fallback
+    assert anthropic_error_content(status)["error"]["message"] == fallback
 
 
 # --- HTTP route --------------------------------------------------------------
@@ -516,6 +576,8 @@ def test_route_stops_reading_a_chunked_body_at_the_cap(
     sent: list[dict[str, Any]] = []
 
     async def receive() -> dict[str, Any]:
+        if sum(received) > 4 * SYSTEMONE_MAX_BODY_BYTES:
+            raise AssertionError("read far past the cap")
         received.append(len(chunk))
         return {"type": "http.request", "body": chunk, "more_body": True}
 
