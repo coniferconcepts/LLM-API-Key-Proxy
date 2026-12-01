@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -346,13 +347,15 @@ def test_error_status_body_is_never_read() -> None:
 def test_compressed_answer_is_refused_and_identity_is_requested() -> None:
     from rotator_library.systemone import SystemoneError
 
+    async def unread():
+        raise AssertionError("compressed body was read")
+        yield b""
+
     calls: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         calls.append(request)
-        return httpx.Response(
-            200, headers={"Content-Encoding": "gzip"}, content=json.dumps(CLEF_ANSWER).encode()
-        )
+        return httpx.Response(200, headers={"Content-Encoding": "gzip"}, content=unread())
 
     client = FakeRotatingClient(handler)
     with pytest.raises(SystemoneError) as error:
@@ -451,6 +454,55 @@ def test_slow_key_acquisition_leaves_no_extra_upstream_budget() -> None:
     assert (error.value.status, error.value.code) == (504, "gateway_timeout")
     assert client.usage_manager.successes == []
     assert len(client.usage_manager.released) == 1
+
+
+@pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity"])
+def test_non_standard_json_constants_are_refused(constant: str) -> None:
+    from rotator_library.systemone import SystemoneError
+
+    raw = ('{"model":"clef","answers":{"q":' + constant + "}}").encode()
+    _calls, handler = _recording_upstream(raw=raw)
+    client = FakeRotatingClient(handler)
+
+    with pytest.raises(SystemoneError) as error:
+        _forward(client, {"model": "clef", "state": "s", "questions": {"q": {}}})
+
+    assert error.value.status == 502
+    assert client.usage_manager.successes == []
+
+
+def test_key_acquisition_is_bounded_by_the_global_deadline() -> None:
+    client = FakeRotatingClient(lambda request: httpx.Response(200, json=CLEF_ANSWER))
+    client.global_timeout = 1
+    client.acquire_timeout = 10
+    started = time.time()
+    _forward(client, {"model": "clef", "state": "s", "questions": {"q": {}}})
+
+    acquired = client.usage_manager.acquired[0]
+    assert acquired["acquire_deadline"] <= acquired["deadline"] <= started + 1.5
+
+
+def test_budget_spent_on_acquisition_starts_no_upstream_call(
+    recwarn: pytest.WarningsRecorder,
+) -> None:
+    from rotator_library.systemone import SystemoneError
+
+    class ExpiredAcquire(FakeUsageManager):
+        async def acquire_key(self, **kwargs: Any) -> str:
+            await asyncio.sleep(1.1)
+            return await super().acquire_key(**kwargs)
+
+    calls, handler = _recording_upstream(200, CLEF_ANSWER)
+    client = FakeRotatingClient(handler)
+    client.usage_manager = ExpiredAcquire()
+    client.global_timeout = 1
+    with pytest.raises(SystemoneError) as error:
+        _forward(client, {"model": "clef", "state": "s", "questions": {"q": {}}})
+
+    assert (error.value.status, error.value.code) == (504, "gateway_timeout")
+    assert calls == []
+    assert len(client.usage_manager.released) == 1
+    assert not [w for w in recwarn if "never awaited" in str(w.message)]
 
 
 def test_slow_drip_answer_is_bounded_by_the_global_timeout() -> None:
@@ -609,6 +661,60 @@ def test_route_is_disabled_in_local_transport_safe_mode(
 
     assert response.status_code == 409
     assert forwarded == []
+
+
+@pytest.mark.parametrize("root_path", ["", "/proxy"])
+def test_mounted_route_keeps_the_json_boundary(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, root_path: str
+) -> None:
+    """A mounted path gets the same structure checks as the plain path."""
+    module = _import_proxy_main(monkeypatch, tmp_path, "http://127.0.0.1:2465/v1", safe_mode=False)
+    _block_catalog_fetches(monkeypatch)
+    state: Any = "leaf"
+    for _ in range(70):
+        state = [state]
+    body = json.dumps(_request(state=state)).encode()
+    sent: list[dict[str, Any]] = []
+    delivered = False
+
+    async def receive() -> dict[str, Any]:
+        nonlocal delivered
+        if delivered:
+            raise AssertionError("body read twice")
+        delivered = True
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": f"{root_path}/v1/systemone",
+        "raw_path": f"{root_path}/v1/systemone".encode(),
+        "query_string": b"",
+        "root_path": root_path,
+        "headers": [
+            (b"host", b"127.0.0.1"),
+            (b"authorization", b"Bearer proxy-token"),
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(body)).encode()),
+        ],
+        "client": ("127.0.0.1", 50000),
+        "server": ("127.0.0.1", 8000),
+    }
+    with TestClient(module.app, base_url="http://127.0.0.1"):
+        asyncio.run(module.app(scope, receive, send))
+
+    start = next(message for message in sent if message["type"] == "http.response.start")
+    reply = b"".join(
+        message.get("body", b"") for message in sent if message["type"] == "http.response.body"
+    )
+    assert start["status"] == 400
+    assert json.loads(reply)["detail"]["code"] == "json_too_deep"
 
 
 @pytest.mark.parametrize("root_path", ["", "/proxy"])

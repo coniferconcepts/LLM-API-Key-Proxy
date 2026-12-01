@@ -99,6 +99,11 @@ def _unique_members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return members
 
 
+def _reject_constant(_constant: str) -> None:
+    # NaN and Infinity are not JSON; strict clients would reject the relayed body.
+    raise SystemoneError(502, "upstream_unavailable")
+
+
 def _valid_usage(usage: Any) -> bool:
     return (
         isinstance(usage, dict)
@@ -109,7 +114,9 @@ def _valid_usage(usage: Any) -> bool:
 
 def _require_clef_answer(body: bytes, credential: str) -> None:
     try:
-        answer = json.loads(body, object_pairs_hook=_unique_members)
+        answer = json.loads(
+            body, object_pairs_hook=_unique_members, parse_constant=_reject_constant
+        )
     except (ValueError, UnicodeDecodeError):
         raise SystemoneError(502, "systemone_identity_mismatch") from None
     model = answer.get("model") if isinstance(answer, dict) else None
@@ -180,7 +187,7 @@ async def forward_systemone(client: Any, upstream_body: dict[str, Any]) -> bytes
         available_keys=credentials,
         model=SYSTEMONE_MODEL,
         deadline=deadline,
-        acquire_deadline=started + client.acquire_timeout,
+        acquire_deadline=min(deadline, started + client.acquire_timeout),
         max_concurrent=client.max_concurrent_requests_per_key.get(SYSTEMONE_PROVIDER, 1),
         all_provider_credentials=credentials,
     )
@@ -188,9 +195,10 @@ async def forward_systemone(client: Any, upstream_body: dict[str, Any]) -> bytes
         try:
             # One total budget covers connect, headers and every body read; httpx's own
             # timeout applies per read only.
+            budget = _remaining(deadline)
             body = await asyncio.wait_for(
                 _post_once(client.http_client, url, upstream_body, credential, deadline),
-                timeout=_remaining(deadline),
+                timeout=budget,
             )
         except (httpx.TimeoutException, asyncio.TimeoutError):
             raise SystemoneError(504, "gateway_timeout") from None

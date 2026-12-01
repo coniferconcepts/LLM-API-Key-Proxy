@@ -123,6 +123,15 @@ def _load_bounded_json(
     return parsed
 
 
+def _route_path(scope: Scope) -> str:
+    """The path the router matches: a mounted root_path prefix is not part of the route."""
+    path = scope.get("path", "")
+    root_path = scope.get("root_path", "")
+    if root_path and path.startswith(root_path):
+        return path[len(root_path) :]
+    return path
+
+
 class BoundedJSONBodyMiddleware:
     def __init__(
         self,
@@ -159,7 +168,7 @@ class BoundedJSONBodyMiddleware:
     async def _reject(
         self, error: JSONBoundaryError, scope: Scope, receive: Receive, send: Send
     ) -> None:
-        path = scope.get("path", "")
+        path = _route_path(scope)
         if path in ANTHROPIC_BODY_PATHS:
             response = JSONResponse(
                 status_code=error.status,
@@ -181,21 +190,20 @@ class BoundedJSONBodyMiddleware:
         await response(scope, receive, send)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        path = _route_path(scope)
         if (
             scope["type"] != "http"
             or scope.get("method") not in {"POST", "PUT", "PATCH"}
-            or scope.get("path") not in self.paths
+            or path not in self.paths
         ):
             await self.app(scope, receive, send)
             return
 
-        max_bytes, too_large_code = self.path_limits.get(
-            scope.get("path", ""), (self.max_bytes, None)
-        )
+        max_bytes, too_large_code = self.path_limits.get(path, (self.max_bytes, None))
         try:
             _authenticate(
                 scope.get("headers", []),
-                scope.get("path", ""),
+                path,
                 self.credential_config_getter(),
             )
             declared = parse_content_length(scope.get("headers", []), max_bytes)
