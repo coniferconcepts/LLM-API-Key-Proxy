@@ -9,7 +9,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import Response
 
-from proxy_app.safe_errors import log_safe_exception
+from proxy_app.safe_errors import log_safe_exception, public_error_detail
 from rotator_library.bounded_campaign import BoundedCampaignError, validate_internal_request
 from rotator_library.error_handler import NoAvailableKeysError
 from rotator_library.systemone import (
@@ -43,7 +43,7 @@ async def _answer(request: Request) -> bytes:
     try:
         bounded = validate_internal_request(headers, payload, method="POST", path=SYSTEMONE_ROUTE)
     except BoundedCampaignError:
-        bounded = True
+        raise SystemoneError(403, "bounded_request_rejected") from None
     if bounded is not None:
         # No bounded campaign covers this route.
         raise SystemoneError(403, "bounded_request_rejected")
@@ -61,9 +61,8 @@ def systemone_router(*dependencies: Callable[..., Any]) -> APIRouter:
             answer = await _answer(request)
         except NoAvailableKeysError as error:
             log_safe_exception("Systemone request", error, 503)
-            raise HTTPException(
-                status_code=503, detail=systemone_error_detail(503, "systemone_unavailable")
-            ) from None
+            # Same public body as the chat routes for an exhausted pool.
+            raise HTTPException(status_code=503, detail=public_error_detail(503)) from None
         except SystemoneError as error:
             raise HTTPException(
                 status_code=error.status, detail=systemone_error_detail(error.status, error.code)

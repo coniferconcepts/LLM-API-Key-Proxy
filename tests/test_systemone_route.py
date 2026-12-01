@@ -248,3 +248,19 @@ def test_route_stops_reading_a_chunked_body_at_the_cap(
     assert start["status"] == 413
     assert json.loads(body)["detail"]["code"] == "systemone_input_too_large"
     assert sum(received) <= SYSTEMONE_MAX_BODY_BYTES + len(chunk)
+
+
+def test_pool_exhaustion_keeps_the_shared_503_body(proxy, monkeypatch: pytest.MonkeyPatch) -> None:
+    client, _forwarded = proxy
+    error_handler = sys.modules["rotator_library.error_handler"]
+    safe_errors = sys.modules["proxy_app.safe_errors"]
+
+    async def exhausted(*_args: Any) -> bytes:
+        raise error_handler.NoAvailableKeysError("fake pool exhausted")
+
+    monkeypatch.setattr(sys.modules["proxy_app.systemone_route"], "forward_systemone", exhausted)
+    response = client.post("/v1/systemone", headers=HEADERS, json=_request())
+
+    assert response.status_code == 503
+    assert response.json()["detail"] == safe_errors.public_error_detail(503)
+    assert "fake pool exhausted" not in response.text

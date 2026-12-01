@@ -219,3 +219,21 @@ def test_answer_too_deep_to_screen_is_a_sanitized_502(monkeypatch: pytest.Monkey
         _forward(client, {"model": "clef", "state": "s", "questions": {"q": {}}})
 
     assert (error.value.status, error.value.code) == (502, "upstream_unavailable")
+
+
+@pytest.mark.parametrize(("nesting", "relayed"), [(62, True), (63, False), (2_000, False)])
+def test_answer_depth_is_capped_on_every_runtime(nesting: int, relayed: bool) -> None:
+    from rotator_library.systemone import SystemoneError
+
+    # Root object and answers map are levels 1 and 2; the cap is 64 levels, as for requests.
+    raw = b'{"model":"clef","answers":{"q":' + b"[" * nesting + b"]" * nesting + b"}}"
+    _calls, handler = _recording_upstream(raw=raw)
+    client = FakeRotatingClient(handler)
+    request = {"model": "clef", "state": "s", "questions": {"q": {}}}
+
+    if relayed:
+        assert _forward(client, request) == raw
+        return
+    with pytest.raises(SystemoneError) as error:
+        _forward(client, request)
+    assert (error.value.status, error.value.code) == (502, "upstream_unavailable")

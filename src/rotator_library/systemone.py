@@ -28,6 +28,7 @@ _ANSWER_MODELS = frozenset({"clef", "clef:cloud"})
 # Ollama's documented systemone answer: {model, answers{...}, usage{...}}; nothing else.
 _ANSWER_FIELDS = frozenset({"model", "answers", "usage"})
 _USAGE_FIELDS = frozenset({"input_tokens", "output_tokens"})
+_MAX_ANSWER_DEPTH = 64  # same nesting cap as requests (request_boundary.MAX_JSON_DEPTH)
 _REQUEST_FIELDS = frozenset({"model", "state", "questions"})
 _UPSTREAM_ERRORS: dict[int, tuple[int, str]] = {
     400: (400, "systemone_request_invalid"),
@@ -113,6 +114,19 @@ def _valid_usage(usage: Any) -> bool:
     )
 
 
+def _within_depth(value: Any) -> bool:
+    # Explicit cap: recursion limits differ across runtimes (3.14 parses far deeper).
+    stack = [(value, 1)]
+    while stack:
+        item, depth = stack.pop()
+        if isinstance(item, (dict, list)):
+            if depth > _MAX_ANSWER_DEPTH:
+                return False
+            children = item.values() if isinstance(item, dict) else item
+            stack.extend((child, depth + 1) for child in children)
+    return True
+
+
 def _require_clef_answer(body: bytes, credentials: list[str]) -> None:
     try:
         answer = json.loads(
@@ -127,6 +141,7 @@ def _require_clef_answer(body: bytes, credentials: list[str]) -> None:
         not set(answer) <= _ANSWER_FIELDS
         or not isinstance(answer.get("answers"), dict)
         or not _valid_usage(answer.get("usage", {}))
+        or not _within_depth(answer)
     ):
         # Errors, diagnostics and unknown fields are never relayed as a success.
         raise SystemoneError(502, "upstream_unavailable")
