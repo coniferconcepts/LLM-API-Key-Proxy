@@ -85,10 +85,11 @@ def validate_systemone_request(payload: Any) -> dict[str, Any]:
 
 
 def _systemone_url(api_base: str | None) -> str:
-    parts = urlsplit(api_base or "")
+    base = api_base or ""
+    parts = urlsplit(base)
     if parts.scheme != "https" or not parts.hostname or parts.username or parts.password:
         raise SystemoneError(503, "systemone_unavailable")
-    return f"{api_base.rstrip('/')}/systemone"
+    return f"{base.rstrip('/')}/systemone"
 
 
 def _unique_members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
