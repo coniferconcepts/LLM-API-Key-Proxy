@@ -69,15 +69,31 @@ def _systemone_url(api_base: str | None) -> str:
     return f"{api_base.rstrip('/')}/systemone"
 
 
-def _require_clef_answer(body: bytes) -> None:
-    if len(body) > SYSTEMONE_MAX_RESPONSE_BYTES:
-        raise SystemoneError(502, "systemone_identity_mismatch")
+def _require_clef_answer(body: bytes, credential: str) -> None:
     try:
         answer = json.loads(body)
     except (ValueError, UnicodeDecodeError):
         raise SystemoneError(502, "systemone_identity_mismatch") from None
-    if not isinstance(answer, dict) or answer.get("model") not in _ANSWER_MODELS:
+    model = answer.get("model") if isinstance(answer, dict) else None
+    if not isinstance(model, str) or model not in _ANSWER_MODELS:
         raise SystemoneError(502, "systemone_identity_mismatch")
+    if "error" in answer or credential.encode() in body:
+        # Never relay an upstream error or an echoed credential as a success.
+        raise SystemoneError(502, "upstream_unavailable")
+
+
+async def _read_capped(response: httpx.Response) -> bytes:
+    if response.headers.get("content-encoding", "identity").strip().lower() != "identity":
+        raise SystemoneError(502, "upstream_unavailable")
+    chunks: list[bytes] = []
+    size = 0
+    # Encoding is identity (checked above), so decoded bytes are the wire bytes.
+    async for chunk in response.aiter_bytes():
+        size += len(chunk)
+        if size > SYSTEMONE_MAX_RESPONSE_BYTES:
+            raise SystemoneError(502, "upstream_unavailable")
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 async def forward_systemone(client: Any, upstream_body: dict[str, Any]) -> bytes:
@@ -98,22 +114,26 @@ async def forward_systemone(client: Any, upstream_body: dict[str, Any]) -> bytes
     )
     try:
         try:
-            response = await client.http_client.post(
+            # Streamed so neither an error body nor an oversized answer is buffered.
+            async with client.http_client.stream(
+                "POST",
                 url,
                 json=upstream_body,
-                headers={"Authorization": f"Bearer {credential}"},
+                headers={"Authorization": f"Bearer {credential}", "Accept-Encoding": "identity"},
                 timeout=max(1.0, deadline - time.time()),
                 follow_redirects=False,
-            )
+            ) as response:
+                if response.status_code != 200:
+                    status, code = _UPSTREAM_ERRORS.get(
+                        response.status_code, (502, "upstream_unavailable")
+                    )
+                    raise SystemoneError(status, code)
+                body = await _read_capped(response)
         except httpx.TimeoutException:
             raise SystemoneError(504, "gateway_timeout") from None
         except httpx.HTTPError:
             raise SystemoneError(502, "upstream_unavailable") from None
-        if response.status_code != 200:
-            status, code = _UPSTREAM_ERRORS.get(response.status_code, (502, "upstream_unavailable"))
-            raise SystemoneError(status, code)
-        body = response.content
-        _require_clef_answer(body)
+        _require_clef_answer(body, credential)
         await client.usage_manager.record_success(credential, SYSTEMONE_MODEL)
         return body
     finally:

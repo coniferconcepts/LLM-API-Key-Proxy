@@ -57,12 +57,19 @@ class FakeProviderConfig:
 
 
 class FakeRotatingClient:
-    def __init__(self, handler, *, base: str | None = "https://ollama.com/v1", keys=None) -> None:
+    def __init__(
+        self,
+        handler,
+        *,
+        base: str | None = "https://ollama.com/v1",
+        keys=None,
+        follow_redirects: bool = False,
+    ) -> None:
         self.api_keys = {"ollama_cloud": [FAKE_CREDENTIAL, "fake-second"] if keys is None else keys}
         self.provider_config = FakeProviderConfig(base)
         self.usage_manager = FakeUsageManager()
         self.http_client = httpx.AsyncClient(
-            transport=httpx.MockTransport(handler), follow_redirects=False
+            transport=httpx.MockTransport(handler), follow_redirects=follow_redirects
         )
         self.global_timeout = 30
         self.acquire_timeout = 5
@@ -207,6 +214,8 @@ def test_upstream_errors_are_terminal_single_attempt_and_sanitized(
         {**CLEF_ANSWER, "model": "glm-5"},
         {"answers": {}},
         ["not", "an", "object"],
+        {**CLEF_ANSWER, "model": []},
+        {**CLEF_ANSWER, "model": {"id": "clef"}},
     ],
 )
 def test_answer_from_another_model_is_rejected(answer: Any) -> None:
@@ -243,8 +252,14 @@ def test_transport_failure_releases_credential_and_does_not_retry() -> None:
 def test_redirect_is_not_followed() -> None:
     from rotator_library.systemone import SystemoneError
 
-    calls, handler = _recording_upstream(307, {"error": "moved"})
-    client = FakeRotatingClient(handler)
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(307, headers={"Location": "https://ollama.com/v1/elsewhere"})
+
+    # The pooled client follows redirects; only the per-request guard stops it.
+    client = FakeRotatingClient(handler, follow_redirects=True)
 
     with pytest.raises(SystemoneError):
         _forward(client, {"model": "clef", "state": "s", "questions": {"q": {}}})
@@ -281,6 +296,90 @@ def test_missing_ollama_cloud_credentials_never_falls_back() -> None:
 
     assert (error.value.status, error.value.code) == (503, "systemone_unavailable")
     assert calls == []
+
+
+def _endless_body(chunks_sent: list[int], chunk: bytes = b"x" * 65_536):
+    async def body():
+        while True:
+            chunks_sent.append(len(chunk))
+            yield chunk
+
+    return body()
+
+
+def test_oversized_answer_stops_reading_at_the_cap() -> None:
+    from rotator_library.systemone import SYSTEMONE_MAX_RESPONSE_BYTES, SystemoneError
+
+    chunks_sent: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=_endless_body(chunks_sent))
+
+    client = FakeRotatingClient(handler)
+    with pytest.raises(SystemoneError) as error:
+        _forward(client, {"model": "clef", "state": "s", "questions": {"q": {}}})
+
+    assert (error.value.status, error.value.code) == (502, "upstream_unavailable")
+    assert sum(chunks_sent) <= SYSTEMONE_MAX_RESPONSE_BYTES + 2 * 65_536
+    assert client.usage_manager.successes == []
+    assert client.usage_manager.released == [(FAKE_CREDENTIAL, "ollama_cloud/clef")]
+
+
+def test_error_status_body_is_never_read() -> None:
+    from rotator_library.systemone import SystemoneError
+
+    chunks_sent: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(402, content=_endless_body(chunks_sent))
+
+    client = FakeRotatingClient(handler)
+    with pytest.raises(SystemoneError) as error:
+        _forward(client, {"model": "clef", "state": "s", "questions": {"q": {}}})
+
+    assert (error.value.status, error.value.code) == (402, "systemone_plan_required")
+    assert chunks_sent == []
+
+
+def test_compressed_answer_is_refused_and_identity_is_requested() -> None:
+    from rotator_library.systemone import SystemoneError
+
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(
+            200, headers={"Content-Encoding": "gzip"}, content=json.dumps(CLEF_ANSWER).encode()
+        )
+
+    client = FakeRotatingClient(handler)
+    with pytest.raises(SystemoneError) as error:
+        _forward(client, {"model": "clef", "state": "s", "questions": {"q": {}}})
+
+    assert (error.value.status, error.value.code) == (502, "upstream_unavailable")
+    assert calls[0].headers["accept-encoding"] == "identity"
+    assert client.usage_manager.successes == []
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {**CLEF_ANSWER, "note": f"echo Bearer {FAKE_CREDENTIAL}"},
+        {**CLEF_ANSWER, "error": {"message": "upstream failure"}},
+    ],
+)
+def test_clef_answer_carrying_an_error_or_the_credential_is_refused(answer: Any) -> None:
+    from rotator_library.systemone import SystemoneError
+
+    _calls, handler = _recording_upstream(200, answer)
+    client = FakeRotatingClient(handler)
+
+    with pytest.raises(SystemoneError) as error:
+        _forward(client, {"model": "clef", "state": "s", "questions": {"q": {}}})
+
+    assert (error.value.status, error.value.code) == (502, "upstream_unavailable")
+    assert FAKE_CREDENTIAL not in str(error.value)
+    assert client.usage_manager.successes == []
 
 
 # --- HTTP route --------------------------------------------------------------
@@ -402,3 +501,53 @@ def test_route_is_disabled_in_local_transport_safe_mode(
 
     assert response.status_code == 409
     assert forwarded == []
+
+
+def test_route_stops_reading_a_chunked_body_at_the_cap(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The body bound applies while reading, before the route sees any bytes."""
+    module = _import_proxy_main(monkeypatch, tmp_path, "http://127.0.0.1:2465/v1", safe_mode=False)
+    _block_catalog_fetches(monkeypatch)
+    from rotator_library.systemone import SYSTEMONE_MAX_BODY_BYTES
+
+    chunk = b"x" * 16_384
+    received: list[int] = []
+    sent: list[dict[str, Any]] = []
+
+    async def receive() -> dict[str, Any]:
+        received.append(len(chunk))
+        return {"type": "http.request", "body": chunk, "more_body": True}
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/v1/systemone",
+        "raw_path": b"/v1/systemone",
+        "query_string": b"",
+        "root_path": "",
+        "headers": [
+            (b"host", b"127.0.0.1"),
+            (b"authorization", b"Bearer proxy-token"),
+            (b"content-type", b"application/json"),
+            (b"transfer-encoding", b"chunked"),
+        ],
+        "client": ("127.0.0.1", 50000),
+        "server": ("127.0.0.1", 8000),
+    }
+    with TestClient(module.app, base_url="http://127.0.0.1"):
+        asyncio.run(module.app(scope, receive, send))
+
+    start = next(message for message in sent if message["type"] == "http.response.start")
+    body = b"".join(
+        message.get("body", b"") for message in sent if message["type"] == "http.response.body"
+    )
+    assert start["status"] == 413
+    assert json.loads(body)["detail"]["code"] == "systemone_input_too_large"
+    assert sum(received) <= SYSTEMONE_MAX_BODY_BYTES + len(chunk)

@@ -12,6 +12,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from proxy_app.request_framing import JSONBoundaryError, parse_content_length
 from proxy_app.safe_errors import anthropic_error_content
+from rotator_library.systemone import SYSTEMONE_MAX_BODY_BYTES, SYSTEMONE_ROUTE
 
 MAX_JSON_BODY_BYTES = 4_194_304
 MAX_JSON_DEPTH = 64
@@ -29,8 +30,13 @@ JSON_BODY_PATHS = frozenset(
         "/v1/quota-stats",
         "/v1/token-count",
         "/v1/cost-estimate",
+        SYSTEMONE_ROUTE,
     }
 )
+# Routes with a tighter body cap than MAX_JSON_BODY_BYTES, and the 413 code they return.
+PATH_BODY_LIMITS: dict[str, tuple[int, str]] = {
+    SYSTEMONE_ROUTE: (SYSTEMONE_MAX_BODY_BYTES, "systemone_input_too_large"),
+}
 ANTHROPIC_BODY_PATHS = frozenset({"/v1/messages", "/v1/messages/count_tokens"})
 
 
@@ -124,6 +130,7 @@ class BoundedJSONBodyMiddleware:
         *,
         paths: frozenset[str] | set[str] = JSON_BODY_PATHS,
         max_bytes: int = MAX_JSON_BODY_BYTES,
+        path_limits: dict[str, tuple[int, str]] | None = None,
         max_depth: int = MAX_JSON_DEPTH,
         max_nodes: int = MAX_JSON_NODES,
         max_number_characters: int = MAX_JSON_NUMBER_CHARACTERS,
@@ -141,6 +148,7 @@ class BoundedJSONBodyMiddleware:
         self.app = app
         self.paths = frozenset(paths)
         self.max_bytes = max_bytes
+        self.path_limits = dict(PATH_BODY_LIMITS if path_limits is None else path_limits)
         self.max_depth = max_depth
         self.max_nodes = max_nodes
         self.max_number_characters = max_number_characters
@@ -181,13 +189,16 @@ class BoundedJSONBodyMiddleware:
             await self.app(scope, receive, send)
             return
 
+        max_bytes, too_large_code = self.path_limits.get(
+            scope.get("path", ""), (self.max_bytes, None)
+        )
         try:
             _authenticate(
                 scope.get("headers", []),
                 scope.get("path", ""),
                 self.credential_config_getter(),
             )
-            declared = parse_content_length(scope.get("headers", []), self.max_bytes)
+            declared = parse_content_length(scope.get("headers", []), max_bytes)
             chunks: list[bytes] = []
             body_size = 0
             loop = asyncio.get_running_loop()
@@ -211,7 +222,7 @@ class BoundedJSONBodyMiddleware:
                     raise JSONBoundaryError(400, "incomplete_body", "Request body is incomplete.")
                 chunk = message.get("body", b"")
                 body_size += len(chunk)
-                if body_size > self.max_bytes:
+                if body_size > max_bytes:
                     raise JSONBoundaryError(
                         413,
                         "body_too_large",
@@ -237,6 +248,10 @@ class BoundedJSONBodyMiddleware:
                 if isinstance(error, JSONBoundaryError)
                 else JSONBoundaryError(400, "invalid_header", "Request framing is invalid.")
             )
+            if boundary_error.status == 413 and too_large_code is not None:
+                boundary_error = JSONBoundaryError(
+                    413, too_large_code, "Request body exceeds this route's limit."
+                )
             await self._reject(boundary_error, scope, receive, send)
             return
 
