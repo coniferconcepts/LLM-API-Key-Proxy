@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+import types
 from pathlib import Path
 from typing import Any
 
@@ -535,6 +536,24 @@ def test_deeply_nested_answer_is_a_sanitized_502() -> None:
         _forward(client, {"model": "clef", "state": "s", "questions": {"q": {}}})
 
     assert error.value.status == 502
+
+
+def test_answer_too_deep_to_screen_is_a_sanitized_502(monkeypatch: pytest.MonkeyPatch) -> None:
+    from rotator_library import systemone
+    from rotator_library.systemone import SystemoneError
+
+    def too_deep(*_args: Any, **_kwargs: Any) -> str:
+        raise RecursionError
+
+    # Parsing can succeed just below the limit where re-serializing for screening fails.
+    monkeypatch.setattr(systemone, "json", types.SimpleNamespace(loads=json.loads, dumps=too_deep))
+    _calls, handler = _recording_upstream(200, CLEF_ANSWER)
+    client = FakeRotatingClient(handler)
+
+    with pytest.raises(SystemoneError) as error:
+        _forward(client, {"model": "clef", "state": "s", "questions": {"q": {}}})
+
+    assert (error.value.status, error.value.code) == (502, "upstream_unavailable")
 
 
 def test_a_stalled_pool_cannot_outlast_the_deadline_and_a_late_key_is_released() -> None:

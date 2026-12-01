@@ -8,7 +8,6 @@ from collections.abc import Callable
 from typing import Any
 
 from starlette.responses import JSONResponse
-from starlette._utils import get_route_path
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from proxy_app.request_framing import JSONBoundaryError, parse_content_length
@@ -122,6 +121,23 @@ def _load_bounded_json(
         elif isinstance(value, list):
             stack.extend((item, depth + 1) for item in value)
     return parsed
+
+
+def get_route_path(scope: Scope) -> str:
+    """The path the router matches, without a mounted root_path prefix.
+
+    Copied from starlette._utils.get_route_path (Starlette 1.6.0) so a private-API change
+    cannot silently alter which requests this boundary covers.
+    """
+    path: str = scope["path"]
+    root_path = scope.get("root_path", "")
+    if not root_path or not path.startswith(root_path):
+        return path
+    if path == root_path:
+        return ""
+    if path[len(root_path)] == "/":
+        return path[len(root_path) :]
+    return path
 
 
 class BoundedJSONBodyMiddleware:

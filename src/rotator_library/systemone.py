@@ -129,7 +129,10 @@ def _require_clef_answer(body: bytes, credentials: list[str]) -> None:
     ):
         # Errors, diagnostics and unknown fields are never relayed as a success.
         raise SystemoneError(502, "upstream_unavailable")
-    decoded = json.dumps(answer, ensure_ascii=False)
+    try:
+        decoded = json.dumps(answer, ensure_ascii=False)
+    except RecursionError:
+        raise SystemoneError(502, "upstream_unavailable") from None
     for credential in credentials:
         # Every pooled key, in raw or JSON-escaped form, not only the one used.
         if credential.encode() in body or credential in decoded:
