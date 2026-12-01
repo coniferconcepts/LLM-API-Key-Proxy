@@ -8,6 +8,7 @@ from collections.abc import Callable
 from typing import Any
 
 from starlette.responses import JSONResponse
+from starlette._utils import get_route_path
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from proxy_app.request_framing import JSONBoundaryError, parse_content_length
@@ -123,15 +124,6 @@ def _load_bounded_json(
     return parsed
 
 
-def _route_path(scope: Scope) -> str:
-    """The path the router matches: a mounted root_path prefix is not part of the route."""
-    path = scope.get("path", "")
-    root_path = scope.get("root_path", "")
-    if root_path and path.startswith(root_path):
-        return path[len(root_path) :]
-    return path
-
-
 class BoundedJSONBodyMiddleware:
     def __init__(
         self,
@@ -168,7 +160,7 @@ class BoundedJSONBodyMiddleware:
     async def _reject(
         self, error: JSONBoundaryError, scope: Scope, receive: Receive, send: Send
     ) -> None:
-        path = _route_path(scope)
+        path = get_route_path(scope)
         if path in ANTHROPIC_BODY_PATHS:
             response = JSONResponse(
                 status_code=error.status,
@@ -190,11 +182,11 @@ class BoundedJSONBodyMiddleware:
         await response(scope, receive, send)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        path = _route_path(scope)
         if (
             scope["type"] != "http"
             or scope.get("method") not in {"POST", "PUT", "PATCH"}
-            or path not in self.paths
+            # The router's own match: a mounted root_path is not part of the route.
+            or (path := get_route_path(scope)) not in self.paths
         ):
             await self.app(scope, receive, send)
             return

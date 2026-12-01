@@ -112,12 +112,12 @@ def _valid_usage(usage: Any) -> bool:
     )
 
 
-def _require_clef_answer(body: bytes, credential: str) -> None:
+def _require_clef_answer(body: bytes, credentials: list[str]) -> None:
     try:
         answer = json.loads(
             body, object_pairs_hook=_unique_members, parse_constant=_reject_constant
         )
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError, RecursionError):
         raise SystemoneError(502, "systemone_identity_mismatch") from None
     model = answer.get("model") if isinstance(answer, dict) else None
     if not isinstance(model, str) or model not in _ANSWER_MODELS:
@@ -130,9 +130,10 @@ def _require_clef_answer(body: bytes, credential: str) -> None:
         # Errors, diagnostics and unknown fields are never relayed as a success.
         raise SystemoneError(502, "upstream_unavailable")
     decoded = json.dumps(answer, ensure_ascii=False)
-    if credential.encode() in body or credential in decoded:
-        # Catches the key in raw or JSON-escaped form.
-        raise SystemoneError(502, "upstream_unavailable")
+    for credential in credentials:
+        # Every pooled key, in raw or JSON-escaped form, not only the one used.
+        if credential.encode() in body or credential in decoded:
+            raise SystemoneError(502, "upstream_unavailable")
 
 
 async def _read_capped(response: httpx.Response) -> bytes:
@@ -175,6 +176,36 @@ async def _post_once(
         return await _read_capped(response)
 
 
+_LATE_RELEASES: set[asyncio.Future[Any]] = set()
+
+
+def _release_when_acquired(acquiring: asyncio.Future[Any], usage_manager: Any) -> None:
+    def release(done: asyncio.Future[Any]) -> None:
+        if done.cancelled() or done.exception() is not None:
+            return
+        releasing = asyncio.ensure_future(usage_manager.release_key(done.result(), SYSTEMONE_MODEL))
+        _LATE_RELEASES.add(releasing)
+        releasing.add_done_callback(_LATE_RELEASES.discard)
+
+    acquiring.add_done_callback(release)
+
+
+async def _acquire_within(usage_manager: Any, **acquire: Any) -> str:
+    """Wait for a key no longer than the deadline; a key that arrives later is released."""
+    budget = _remaining(acquire["deadline"])
+    # Not cancelled on timeout: the pool may hold internal locks mid-acquire, so it is
+    # left to finish and any key it hands out is returned to the pool.
+    acquiring = asyncio.ensure_future(usage_manager.acquire_key(**acquire))
+    try:
+        return await asyncio.wait_for(asyncio.shield(acquiring), timeout=budget)
+    except asyncio.TimeoutError:
+        _release_when_acquired(acquiring, usage_manager)
+        raise SystemoneError(504, "gateway_timeout") from None
+    except asyncio.CancelledError:
+        _release_when_acquired(acquiring, usage_manager)
+        raise
+
+
 async def forward_systemone(client: Any, upstream_body: dict[str, Any]) -> bytes:
     """POST once to Ollama Cloud with one pooled credential; return the body unchanged."""
     credentials = list(client.api_keys.get(SYSTEMONE_PROVIDER) or ())
@@ -183,7 +214,8 @@ async def forward_systemone(client: Any, upstream_body: dict[str, Any]) -> bytes
     url = _systemone_url(client.provider_config.get_api_base(SYSTEMONE_PROVIDER))
     started = time.time()
     deadline = started + client.global_timeout
-    credential = await client.usage_manager.acquire_key(
+    credential = await _acquire_within(
+        client.usage_manager,
         available_keys=credentials,
         model=SYSTEMONE_MODEL,
         deadline=deadline,
@@ -204,7 +236,7 @@ async def forward_systemone(client: Any, upstream_body: dict[str, Any]) -> bytes
             raise SystemoneError(504, "gateway_timeout") from None
         except httpx.HTTPError:
             raise SystemoneError(502, "upstream_unavailable") from None
-        _require_clef_answer(body, credential)
+        _require_clef_answer(body, credentials)
         await client.usage_manager.record_success(credential, SYSTEMONE_MODEL)
         return body
     finally:

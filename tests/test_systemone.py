@@ -485,7 +485,7 @@ def test_key_acquisition_is_bounded_by_the_global_deadline() -> None:
 def test_budget_spent_on_acquisition_starts_no_upstream_call(
     recwarn: pytest.WarningsRecorder,
 ) -> None:
-    from rotator_library.systemone import SystemoneError
+    from rotator_library.systemone import SystemoneError, forward_systemone
 
     class ExpiredAcquire(FakeUsageManager):
         async def acquire_key(self, **kwargs: Any) -> str:
@@ -496,13 +496,74 @@ def test_budget_spent_on_acquisition_starts_no_upstream_call(
     client = FakeRotatingClient(handler)
     client.usage_manager = ExpiredAcquire()
     client.global_timeout = 1
-    with pytest.raises(SystemoneError) as error:
-        _forward(client, {"model": "clef", "state": "s", "questions": {"q": {}}})
 
-    assert (error.value.status, error.value.code) == (504, "gateway_timeout")
+    async def scenario() -> SystemoneError:
+        with pytest.raises(SystemoneError) as error:
+            await forward_systemone(client, {"model": "clef", "state": "s", "questions": {"q": {}}})
+        await asyncio.sleep(0.5)  # the pool hands out the key late; it must go back
+        return error.value
+
+    error = asyncio.run(scenario())
+    assert (error.status, error.code) == (504, "gateway_timeout")
     assert calls == []
     assert len(client.usage_manager.released) == 1
     assert not [w for w in recwarn if "never awaited" in str(w.message)]
+
+
+def test_any_pooled_credential_in_an_answer_is_refused() -> None:
+    from rotator_library.systemone import SystemoneError
+
+    answer = {**CLEF_ANSWER, "answers": {"ok": {"type": "choice", "choice": "fake-second"}}}
+    _calls, handler = _recording_upstream(200, answer)
+    client = FakeRotatingClient(handler)
+
+    with pytest.raises(SystemoneError) as error:
+        _forward(client, {"model": "clef", "state": "s", "questions": {"q": {}}})
+
+    assert (error.value.status, error.value.code) == (502, "upstream_unavailable")
+    assert client.usage_manager.successes == []
+
+
+def test_deeply_nested_answer_is_a_sanitized_502() -> None:
+    from rotator_library.systemone import SystemoneError
+
+    raw = b'{"model":"clef","answers":{"q":' + b"[" * 50_000 + b"]" * 50_000 + b"}}"
+    _calls, handler = _recording_upstream(raw=raw)
+    client = FakeRotatingClient(handler)
+
+    with pytest.raises(SystemoneError) as error:
+        _forward(client, {"model": "clef", "state": "s", "questions": {"q": {}}})
+
+    assert error.value.status == 502
+
+
+def test_a_stalled_pool_cannot_outlast_the_deadline_and_a_late_key_is_released() -> None:
+    from rotator_library.systemone import SystemoneError, forward_systemone
+
+    class StalledAcquire(FakeUsageManager):
+        async def acquire_key(self, **kwargs: Any) -> str:
+            # Like the pool's init lock: waits without looking at any deadline.
+            await asyncio.sleep(0.3)
+            return await super().acquire_key(**kwargs)
+
+    calls, handler = _recording_upstream(200, CLEF_ANSWER)
+    client = FakeRotatingClient(handler)
+    client.usage_manager = StalledAcquire()
+    client.global_timeout = 0.05
+
+    async def scenario() -> float:
+        started = time.monotonic()
+        with pytest.raises(SystemoneError) as error:
+            await forward_systemone(client, {"model": "clef", "state": "s", "questions": {}})
+        elapsed = time.monotonic() - started
+        assert (error.value.status, error.value.code) == (504, "gateway_timeout")
+        await asyncio.sleep(0.5)
+        return elapsed
+
+    elapsed = asyncio.run(scenario())
+    assert elapsed < 0.2
+    assert calls == []
+    assert client.usage_manager.released == [(FAKE_CREDENTIAL, "ollama_cloud/clef")]
 
 
 def test_slow_drip_answer_is_bounded_by_the_global_timeout() -> None:
@@ -663,9 +724,12 @@ def test_route_is_disabled_in_local_transport_safe_mode(
     assert forwarded == []
 
 
-@pytest.mark.parametrize("root_path", ["", "/proxy"])
+@pytest.mark.parametrize(
+    ("root_path", "path"),
+    [("", "/v1/systemone"), ("/proxy", "/proxy/v1/systemone"), ("/", "/v1/systemone")],
+)
 def test_mounted_route_keeps_the_json_boundary(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, root_path: str
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, root_path: str, path: str
 ) -> None:
     """A mounted path gets the same structure checks as the plain path."""
     module = _import_proxy_main(monkeypatch, tmp_path, "http://127.0.0.1:2465/v1", safe_mode=False)
@@ -693,8 +757,8 @@ def test_mounted_route_keeps_the_json_boundary(
         "http_version": "1.1",
         "method": "POST",
         "scheme": "http",
-        "path": f"{root_path}/v1/systemone",
-        "raw_path": f"{root_path}/v1/systemone".encode(),
+        "path": path,
+        "raw_path": path.encode(),
         "query_string": b"",
         "root_path": root_path,
         "headers": [
