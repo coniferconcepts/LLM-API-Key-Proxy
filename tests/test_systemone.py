@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 import time
 import types
 from pathlib import Path
@@ -638,7 +639,9 @@ def proxy(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
         forwarded.append(body)
         return b'{"model":"clef","answers":{},"usage":{"input_tokens":1,"output_tokens":1}} '
 
-    monkeypatch.setattr(module, "forward_systemone", fake_forward)
+    # The module main.py loaded (the import helper reloads proxy_app).
+    systemone_route = sys.modules["proxy_app.systemone_route"]
+    monkeypatch.setattr(systemone_route, "forward_systemone", fake_forward)
     with TestClient(module.app, base_url="http://127.0.0.1") as client:
         yield client, forwarded
 
@@ -735,7 +738,9 @@ def test_route_is_disabled_in_local_transport_safe_mode(
         forwarded.append(args)
         return b"{}"
 
-    monkeypatch.setattr(module, "forward_systemone", fake_forward)
+    # The module main.py loaded (the import helper reloads proxy_app).
+    systemone_route = sys.modules["proxy_app.systemone_route"]
+    monkeypatch.setattr(systemone_route, "forward_systemone", fake_forward)
     with TestClient(module.app, base_url="http://127.0.0.1") as client:
         response = client.post("/v1/systemone", headers=HEADERS, json=_request())
 

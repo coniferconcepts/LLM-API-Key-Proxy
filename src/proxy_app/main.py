@@ -163,7 +163,7 @@ with _console.status("[dim]Loading FastAPI framework...", spinner="dots"):
     from contextlib import aclosing, asynccontextmanager
     from fastapi import FastAPI, Request, HTTPException, Depends
     from fastapi.middleware.cors import CORSMiddleware
-    from fastapi.responses import StreamingResponse, JSONResponse, Response
+    from fastapi.responses import StreamingResponse, JSONResponse
 
 print("  → Loading core dependencies...")
 with _console.status("[dim]Loading core dependencies...", spinner="dots"):
@@ -200,14 +200,7 @@ with _console.status("[dim]Initializing proxy core...", spinner="dots"):
         validate_internal_request,
     )
     from rotator_library.credential_manager import CredentialManager
-    from rotator_library.systemone import (
-        SYSTEMONE_MAX_BODY_BYTES,
-        SYSTEMONE_ROUTE,
-        SystemoneError,
-        forward_systemone,
-        systemone_error_detail,
-        validate_systemone_request,
-    )
+    from proxy_app.systemone_route import systemone_router
     from rotator_library.provider_config import (
         discover_api_keys_from_env,
         normalize_credential_provider,
@@ -344,9 +337,7 @@ print(
 
 # Clear screen and reprint header for clean startup view
 # This pushes loading messages up (still in scroll history) but shows a clean final screen
-import os as _os_module
-
-_os_module.system("cls" if _os_module.name == "nt" else "clear")
+os.system("cls" if os.name == "nt" else "clear")
 
 # Reprint header
 print("━" * 70)
@@ -1248,49 +1239,7 @@ async def anthropic_count_tokens(
         raise _safe_http_exception(500, "Anthropic token count", e)
 
 
-@app.post(SYSTEMONE_ROUTE)
-async def systemone(
-    request: Request,
-    client: RotatingClient = Depends(get_rotating_client),
-    _=Depends(verify_api_key),
-    _local_transport_guard=Depends(reject_non_chat_inference_in_safe_mode),
-):
-    """Clef-only Ollama Cloud structured decision call; the body is returned unchanged."""
-    try:
-        # Capped while reading, so the bound holds even where the middleware is bypassed
-        # (for example a mounted root_path).
-        chunks: list[bytes] = []
-        size = 0
-        async for chunk in request.stream():
-            size += len(chunk)
-            if size > SYSTEMONE_MAX_BODY_BYTES:
-                raise SystemoneError(413, "systemone_input_too_large")
-            chunks.append(chunk)
-        raw_body = b"".join(chunks)
-        try:
-            payload = json.loads(raw_body)
-        except (ValueError, UnicodeDecodeError):
-            raise SystemoneError(400, "systemone_request_invalid") from None
-        headers = {name.lower(): value for name, value in request.headers.items()}
-        try:
-            bounded = validate_internal_request(
-                headers, payload, method="POST", path=SYSTEMONE_ROUTE
-            )
-        except BoundedCampaignError:
-            bounded = True
-        if bounded is not None:
-            # No bounded campaign covers this route.
-            raise SystemoneError(403, "bounded_request_rejected")
-        upstream_body = validate_systemone_request(payload)
-        answer = await forward_systemone(client, upstream_body)
-    except SystemoneError as error:
-        raise HTTPException(
-            status_code=error.status,
-            detail=systemone_error_detail(error.status, error.code),
-        ) from None
-    except NoAvailableKeysError as error:
-        raise _safe_http_exception(503, "Systemone request", error) from None
-    return Response(content=answer, status_code=200, media_type="application/json")
+app.include_router(systemone_router(verify_api_key, reject_non_chat_inference_in_safe_mode))
 
 
 @app.post("/v1/embeddings")
@@ -1529,8 +1478,7 @@ async def get_quota_stats(
     """
     _ensure_local_transport_configuration_current()
     try:
-        stats = await client.get_quota_stats(provider_filter=provider)
-        return stats
+        return await client.get_quota_stats(provider_filter=provider)
     except Exception as e:
         raise _safe_http_exception(500, "Quota stats", e)
 
