@@ -1,0 +1,404 @@
+"""Clef-only POST /v1/systemone (cos#1603): fakes only, no network, no real keys."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from starlette.testclient import TestClient
+
+from test_local_transport_safe_mode import _block_catalog_fetches, _import_proxy_main
+
+FAKE_CREDENTIAL = "fake-ollama-cloud-credential"
+CLEF_ANSWER = {
+    "model": "clef",
+    "answers": {"ok": {"type": "choice", "choice": "yes"}},
+    "usage": {"input_tokens": 12, "output_tokens": 3},
+}
+
+
+def _request(**overrides: Any) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "model": "ollama_cloud/clef",
+        "state": "the build is green",
+        "questions": {"ok": {"type": "choice", "choices": ["yes", "no"]}},
+    }
+    body.update(overrides)
+    return body
+
+
+class FakeUsageManager:
+    def __init__(self) -> None:
+        self.acquired: list[dict[str, Any]] = []
+        self.released: list[tuple[str, str]] = []
+        self.successes: list[tuple[str, str]] = []
+
+    async def acquire_key(self, **kwargs: Any) -> str:
+        self.acquired.append(kwargs)
+        return kwargs["available_keys"][0]
+
+    async def release_key(self, key: str, model: str) -> None:
+        self.released.append((key, model))
+
+    async def record_success(self, key: str, model: str, completion_response: Any = None) -> None:
+        self.successes.append((key, model))
+
+
+class FakeProviderConfig:
+    def __init__(self, base: str | None) -> None:
+        self.base = base
+
+    def get_api_base(self, provider: str) -> str | None:
+        return self.base if provider == "ollama_cloud" else None
+
+
+class FakeRotatingClient:
+    def __init__(self, handler, *, base: str | None = "https://ollama.com/v1", keys=None) -> None:
+        self.api_keys = {"ollama_cloud": [FAKE_CREDENTIAL, "fake-second"] if keys is None else keys}
+        self.provider_config = FakeProviderConfig(base)
+        self.usage_manager = FakeUsageManager()
+        self.http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), follow_redirects=False
+        )
+        self.global_timeout = 30
+        self.acquire_timeout = 5
+        self.max_concurrent_requests_per_key = {"ollama_cloud": 3}
+
+
+def _recording_upstream(status: int = 200, payload: Any = None, *, raw: bytes | None = None):
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        if raw is not None:
+            return httpx.Response(status, content=raw)
+        return httpx.Response(status, json=CLEF_ANSWER if payload is None else payload)
+
+    return calls, handler
+
+
+def _forward(client: FakeRotatingClient, body: dict[str, Any]) -> bytes:
+    from rotator_library.systemone import forward_systemone
+
+    return asyncio.run(forward_systemone(client, body))
+
+
+# --- request validation -------------------------------------------------------
+
+
+def test_validate_accepts_only_clef_and_rebuilds_body() -> None:
+    from rotator_library.systemone import validate_systemone_request
+
+    upstream = validate_systemone_request(_request())
+
+    assert upstream == {
+        "model": "clef",
+        "state": "the build is green",
+        "questions": {"ok": {"type": "choice", "choices": ["yes", "no"]}},
+    }
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["ollama_cloud/glm-5", "clef", "clef-shadow", "openrouter/clef", "OLLAMA_CLOUD/clef", None, 7],
+)
+def test_validate_refuses_every_other_model(model: Any) -> None:
+    from rotator_library.systemone import SystemoneError, validate_systemone_request
+
+    with pytest.raises(SystemoneError) as error:
+        validate_systemone_request(_request(model=model))
+
+    assert (error.value.status, error.value.code) == (400, "systemone_model_not_allowed")
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        [],
+        _request(images=["aGk="]),
+        _request(keep_alive="5m"),
+        _request(api_base="https://evil.invalid"),
+        _request(questions={}),
+        _request(questions={f"q{i}": {"type": "noul"} for i in range(65)}),
+        _request(questions=["not", "an", "object"]),
+        _request(state=None),
+        {k: v for k, v in _request().items() if k != "state"},
+    ],
+)
+def test_validate_refuses_bad_shapes(payload: Any) -> None:
+    from rotator_library.systemone import SystemoneError, validate_systemone_request
+
+    with pytest.raises(SystemoneError) as error:
+        validate_systemone_request(payload)
+
+    assert (error.value.status, error.value.code) == (400, "systemone_request_invalid")
+
+
+def test_body_cap_matches_65536_tokens_at_4_bytes_each() -> None:
+    from rotator_library.systemone import SYSTEMONE_MAX_BODY_BYTES
+
+    assert SYSTEMONE_MAX_BODY_BYTES == 65_536 * 4
+
+
+# --- upstream forwarding -------------------------------------------------------
+
+
+def test_forward_posts_once_to_ollama_cloud_systemone_and_passes_bytes_through() -> None:
+    raw = json.dumps(CLEF_ANSWER, separators=(",", ":")).encode() + b"  "
+    calls, handler = _recording_upstream(raw=raw)
+    client = FakeRotatingClient(handler)
+
+    result = _forward(client, {"model": "clef", "state": "s", "questions": {"q": {}}})
+
+    assert result == raw
+    assert len(calls) == 1
+    sent = calls[0]
+    assert str(sent.url) == "https://ollama.com/v1/systemone"
+    assert sent.method == "POST"
+    assert sent.headers["authorization"] == f"Bearer {FAKE_CREDENTIAL}"
+    assert json.loads(sent.content) == {"model": "clef", "state": "s", "questions": {"q": {}}}
+    manager = client.usage_manager
+    assert [call["model"] for call in manager.acquired] == ["ollama_cloud/clef"]
+    assert manager.acquired[0]["available_keys"] == [FAKE_CREDENTIAL, "fake-second"]
+    assert manager.released == [(FAKE_CREDENTIAL, "ollama_cloud/clef")]
+    assert manager.successes == [(FAKE_CREDENTIAL, "ollama_cloud/clef")]
+
+
+@pytest.mark.parametrize(
+    ("upstream_status", "status", "code"),
+    [
+        (400, 400, "systemone_request_invalid"),
+        (401, 502, "systemone_provider_auth"),
+        (402, 402, "systemone_plan_required"),
+        (403, 502, "systemone_provider_auth"),
+        (404, 502, "upstream_unavailable"),
+        (413, 413, "systemone_input_too_large"),
+        (429, 429, "rate_limited"),
+        (500, 502, "upstream_unavailable"),
+    ],
+)
+def test_upstream_errors_are_terminal_single_attempt_and_sanitized(
+    upstream_status: int, status: int, code: str
+) -> None:
+    from rotator_library.systemone import SystemoneError
+
+    leaked = f"upstream said {FAKE_CREDENTIAL}"
+    calls, handler = _recording_upstream(upstream_status, {"error": leaked})
+    client = FakeRotatingClient(handler)
+
+    with pytest.raises(SystemoneError) as error:
+        _forward(client, {"model": "clef", "state": "s", "questions": {"q": {}}})
+
+    assert (error.value.status, error.value.code) == (status, code)
+    assert leaked not in str(error.value)
+    assert len(calls) == 1, "no rotation to a second credential"
+    assert len(client.usage_manager.acquired) == 1
+    assert client.usage_manager.released == [(FAKE_CREDENTIAL, "ollama_cloud/clef")]
+    assert client.usage_manager.successes == []
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {**CLEF_ANSWER, "model": "glm-5"},
+        {"answers": {}},
+        ["not", "an", "object"],
+    ],
+)
+def test_answer_from_another_model_is_rejected(answer: Any) -> None:
+    from rotator_library.systemone import SystemoneError
+
+    _calls, handler = _recording_upstream(200, answer)
+    client = FakeRotatingClient(handler)
+
+    with pytest.raises(SystemoneError) as error:
+        _forward(client, {"model": "clef", "state": "s", "questions": {"q": {}}})
+
+    assert (error.value.status, error.value.code) == (502, "systemone_identity_mismatch")
+    assert client.usage_manager.successes == []
+
+
+def test_transport_failure_releases_credential_and_does_not_retry() -> None:
+    from rotator_library.systemone import SystemoneError
+
+    attempts: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(request)
+        raise httpx.ConnectError("boom", request=request)
+
+    client = FakeRotatingClient(handler)
+    with pytest.raises(SystemoneError) as error:
+        _forward(client, {"model": "clef", "state": "s", "questions": {"q": {}}})
+
+    assert (error.value.status, error.value.code) == (502, "upstream_unavailable")
+    assert len(attempts) == 1
+    assert client.usage_manager.released == [(FAKE_CREDENTIAL, "ollama_cloud/clef")]
+
+
+def test_redirect_is_not_followed() -> None:
+    from rotator_library.systemone import SystemoneError
+
+    calls, handler = _recording_upstream(307, {"error": "moved"})
+    client = FakeRotatingClient(handler)
+
+    with pytest.raises(SystemoneError):
+        _forward(client, {"model": "clef", "state": "s", "questions": {"q": {}}})
+
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "base", ["http://ollama.com/v1", "https://user:pw@ollama.com/v1", "ftp://ollama.com", ""]
+)
+def test_non_https_base_is_refused_before_any_credential_is_acquired(base: str) -> None:
+    from rotator_library.systemone import SystemoneError
+
+    calls, handler = _recording_upstream()
+    client = FakeRotatingClient(handler, base=base)
+
+    with pytest.raises(SystemoneError) as error:
+        _forward(client, {"model": "clef", "state": "s", "questions": {"q": {}}})
+
+    assert error.value.status == 503
+    assert calls == []
+    assert client.usage_manager.acquired == []
+
+
+def test_missing_ollama_cloud_credentials_never_falls_back() -> None:
+    from rotator_library.systemone import SystemoneError
+
+    calls, handler = _recording_upstream()
+    client = FakeRotatingClient(handler, keys=[])
+    client.api_keys["openrouter"] = ["fake-openrouter"]
+
+    with pytest.raises(SystemoneError) as error:
+        _forward(client, {"model": "clef", "state": "s", "questions": {"q": {}}})
+
+    assert (error.value.status, error.value.code) == (503, "systemone_unavailable")
+    assert calls == []
+
+
+# --- HTTP route --------------------------------------------------------------
+
+
+HEADERS = {"Authorization": "Bearer proxy-token", "Host": "127.0.0.1"}
+
+
+@pytest.fixture
+def proxy(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    module = _import_proxy_main(monkeypatch, tmp_path, "http://127.0.0.1:2465/v1", safe_mode=False)
+    _block_catalog_fetches(monkeypatch)
+    forwarded: list[dict[str, Any]] = []
+
+    async def fake_forward(_client: Any, body: dict[str, Any]) -> bytes:
+        forwarded.append(body)
+        return b'{"model":"clef","answers":{},"usage":{"input_tokens":1,"output_tokens":1}} '
+
+    monkeypatch.setattr(module, "forward_systemone", fake_forward)
+    with TestClient(module.app, base_url="http://127.0.0.1") as client:
+        yield client, forwarded
+
+
+def test_route_requires_the_proxy_key(proxy) -> None:
+    client, forwarded = proxy
+
+    response = client.post("/v1/systemone", headers={"Host": "127.0.0.1"}, json=_request())
+
+    assert response.status_code == 401
+    assert forwarded == []
+
+
+def test_route_forwards_clef_and_returns_upstream_bytes(proxy) -> None:
+    client, forwarded = proxy
+
+    response = client.post("/v1/systemone", headers=HEADERS, json=_request())
+
+    assert response.status_code == 200
+    assert response.content == (
+        b'{"model":"clef","answers":{},"usage":{"input_tokens":1,"output_tokens":1}} '
+    )
+    assert response.headers["content-type"].startswith("application/json")
+    assert forwarded == [
+        {
+            "model": "clef",
+            "state": "the build is green",
+            "questions": {"ok": {"type": "choice", "choices": ["yes", "no"]}},
+        }
+    ]
+
+
+def test_route_refuses_other_models_before_forwarding(proxy) -> None:
+    client, forwarded = proxy
+
+    response = client.post(
+        "/v1/systemone", headers=HEADERS, json=_request(model="ollama_cloud/glm-5")
+    )
+
+    assert response.status_code == 400
+    assert response.json()["detail"]["code"] == "systemone_model_not_allowed"
+    assert forwarded == []
+
+
+def test_route_refuses_oversized_body_before_forwarding(proxy) -> None:
+    client, forwarded = proxy
+    body = json.dumps(_request(state="x" * (65_536 * 4))).encode()
+
+    response = client.post(
+        "/v1/systemone",
+        headers={**HEADERS, "Content-Type": "application/json"},
+        content=body,
+    )
+
+    assert response.status_code == 413
+    assert response.json()["detail"]["code"] == "systemone_input_too_large"
+    assert forwarded == []
+
+
+@pytest.mark.parametrize(
+    "override",
+    [{"api_key": "client-supplied"}, {"metadata": {"api_base": "https://evil.invalid"}}],
+)
+def test_route_refuses_client_overrides(proxy, override: dict[str, Any]) -> None:
+    client, forwarded = proxy
+
+    response = client.post("/v1/systemone", headers=HEADERS, json=_request(**override))
+
+    assert response.status_code == 400
+    assert forwarded == []
+
+
+def test_route_refuses_bounded_campaign_headers(proxy) -> None:
+    client, forwarded = proxy
+
+    response = client.post(
+        "/v1/systemone",
+        headers={**HEADERS, "X-Opencode-Bounded-Attempt": "1"},
+        json=_request(),
+    )
+
+    assert response.status_code == 403
+    assert forwarded == []
+
+
+def test_route_is_disabled_in_local_transport_safe_mode(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    module = _import_proxy_main(monkeypatch, tmp_path, "http://127.0.0.1:2465/v1", safe_mode=True)
+    _block_catalog_fetches(monkeypatch)
+    forwarded: list[Any] = []
+
+    async def fake_forward(*args: Any) -> bytes:
+        forwarded.append(args)
+        return b"{}"
+
+    monkeypatch.setattr(module, "forward_systemone", fake_forward)
+    with TestClient(module.app, base_url="http://127.0.0.1") as client:
+        response = client.post("/v1/systemone", headers=HEADERS, json=_request())
+
+    assert response.status_code == 409
+    assert forwarded == []

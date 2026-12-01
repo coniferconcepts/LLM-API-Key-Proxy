@@ -18,11 +18,14 @@ from rotator_library.error_handler import (
 _PUBLIC_ERRORS: dict[int, tuple[str, str, str]] = {
     400: ("invalid_request", "invalid_request", "The request is invalid."),
     401: ("authentication_error", "authentication_failed", "Authentication failed."),
+    402: ("payment_required", "payment_required", "The upstream plan does not allow this request."),
+    403: ("permission_error", "forbidden", "The request is not allowed."),
     409: (
         "conflict_error",
         "conflict",
         "The request conflicts with the current proxy mode.",
     ),
+    413: ("request_too_large", "request_too_large", "The request is too large."),
     429: ("rate_limit_error", "rate_limited", "The upstream service rate limited the request."),
     500: ("proxy_internal_error", "internal_error", "The proxy could not complete the request."),
     502: ("upstream_error", "bad_gateway", "The upstream service returned an invalid response."),
