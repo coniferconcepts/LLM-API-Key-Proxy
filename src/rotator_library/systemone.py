@@ -27,6 +27,7 @@ SYSTEMONE_MAX_RESPONSE_BYTES = 1_048_576
 _ANSWER_MODELS = frozenset({"clef", "clef:cloud"})
 # Ollama's documented systemone answer: {model, answers{...}, usage{...}}; nothing else.
 _ANSWER_FIELDS = frozenset({"model", "answers", "usage"})
+_USAGE_FIELDS = frozenset({"input_tokens", "output_tokens"})
 _REQUEST_FIELDS = frozenset({"model", "state", "questions"})
 _UPSTREAM_ERRORS: dict[int, tuple[int, str]] = {
     400: (400, "systemone_request_invalid"),
@@ -90,9 +91,25 @@ def _systemone_url(api_base: str | None) -> str:
     return f"{api_base.rstrip('/')}/systemone"
 
 
+def _unique_members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    # A repeated member could hide a value from screening while the raw bytes still carry it.
+    members = dict(pairs)
+    if len(members) != len(pairs):
+        raise SystemoneError(502, "upstream_unavailable")
+    return members
+
+
+def _valid_usage(usage: Any) -> bool:
+    return (
+        isinstance(usage, dict)
+        and set(usage) <= _USAGE_FIELDS
+        and all(type(count) is int and count >= 0 for count in usage.values())
+    )
+
+
 def _require_clef_answer(body: bytes, credential: str) -> None:
     try:
-        answer = json.loads(body)
+        answer = json.loads(body, object_pairs_hook=_unique_members)
     except (ValueError, UnicodeDecodeError):
         raise SystemoneError(502, "systemone_identity_mismatch") from None
     model = answer.get("model") if isinstance(answer, dict) else None
@@ -101,7 +118,7 @@ def _require_clef_answer(body: bytes, credential: str) -> None:
     if (
         not set(answer) <= _ANSWER_FIELDS
         or not isinstance(answer.get("answers"), dict)
-        or not isinstance(answer.get("usage", {}), dict)
+        or not _valid_usage(answer.get("usage", {}))
     ):
         # Errors, diagnostics and unknown fields are never relayed as a success.
         raise SystemoneError(502, "upstream_unavailable")
@@ -125,6 +142,14 @@ async def _read_capped(response: httpx.Response) -> bytes:
     return b"".join(chunks)
 
 
+def _remaining(deadline: float) -> float:
+    # No floor: time spent waiting for a key comes out of the same budget.
+    remaining = deadline - time.time()
+    if remaining <= 0:
+        raise SystemoneError(504, "gateway_timeout")
+    return remaining
+
+
 async def _post_once(
     http_client: Any, url: str, upstream_body: dict[str, Any], credential: str, deadline: float
 ) -> bytes:
@@ -134,7 +159,7 @@ async def _post_once(
         url,
         json=upstream_body,
         headers={"Authorization": f"Bearer {credential}", "Accept-Encoding": "identity"},
-        timeout=max(1.0, deadline - time.time()),
+        timeout=_remaining(deadline),
         follow_redirects=False,
     ) as response:
         if response.status_code != 200:
@@ -165,7 +190,7 @@ async def forward_systemone(client: Any, upstream_body: dict[str, Any]) -> bytes
             # timeout applies per read only.
             body = await asyncio.wait_for(
                 _post_once(client.http_client, url, upstream_body, credential, deadline),
-                timeout=max(1.0, deadline - time.time()),
+                timeout=_remaining(deadline),
             )
         except (httpx.TimeoutException, asyncio.TimeoutError):
             raise SystemoneError(504, "gateway_timeout") from None

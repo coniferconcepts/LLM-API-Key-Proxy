@@ -372,6 +372,9 @@ def test_compressed_answer_is_refused_and_identity_is_requested() -> None:
         {"model": "clef", "answers": ["not", "a", "map"]},
         {**CLEF_ANSWER, "debug": "extra field"},
         {**CLEF_ANSWER, "usage": "not a map"},
+        {"model": "clef", "answers": {}, "usage": {"message": "upstream diagnostic"}},
+        {**CLEF_ANSWER, "usage": {"input_tokens": "12"}},
+        {**CLEF_ANSWER, "usage": {"input_tokens": True}},
     ],
 )
 def test_clef_answer_carrying_an_error_or_the_credential_is_refused(answer: Any) -> None:
@@ -403,6 +406,51 @@ def test_json_escaped_credential_in_an_answer_is_refused() -> None:
 
     assert (error.value.status, error.value.code) == (502, "upstream_unavailable")
     assert client.usage_manager.successes == []
+
+
+def test_duplicate_members_cannot_hide_an_escaped_credential() -> None:
+    from rotator_library.systemone import SystemoneError
+
+    escaped = "".join(f"\\u{ord(char):04x}" for char in FAKE_CREDENTIAL)
+    raw = (
+        '{"model":"clef","answers":{"q":"' + escaped + '","q":"ok"},'
+        '"usage":{"input_tokens":1,"output_tokens":1}}'
+    ).encode()
+    assert FAKE_CREDENTIAL not in json.dumps(json.loads(raw))
+    _calls, handler = _recording_upstream(raw=raw)
+    client = FakeRotatingClient(handler)
+
+    with pytest.raises(SystemoneError) as error:
+        _forward(client, {"model": "clef", "state": "s", "questions": {"q": {}}})
+
+    assert error.value.status == 502
+    assert client.usage_manager.successes == []
+
+
+def test_slow_key_acquisition_leaves_no_extra_upstream_budget() -> None:
+    from rotator_library.systemone import SystemoneError
+
+    class SlowAcquire(FakeUsageManager):
+        async def acquire_key(self, **kwargs: Any) -> str:
+            await asyncio.sleep(0.75)
+            return await super().acquire_key(**kwargs)
+
+    async def body():
+        await asyncio.sleep(0.55)
+        yield json.dumps(CLEF_ANSWER).encode()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body())
+
+    client = FakeRotatingClient(handler)
+    client.usage_manager = SlowAcquire()
+    client.global_timeout = 1
+    with pytest.raises(SystemoneError) as error:
+        _forward(client, {"model": "clef", "state": "s", "questions": {"q": {}}})
+
+    assert (error.value.status, error.value.code) == (504, "gateway_timeout")
+    assert client.usage_manager.successes == []
+    assert len(client.usage_manager.released) == 1
 
 
 def test_slow_drip_answer_is_bounded_by_the_global_timeout() -> None:
@@ -563,8 +611,9 @@ def test_route_is_disabled_in_local_transport_safe_mode(
     assert forwarded == []
 
 
+@pytest.mark.parametrize("root_path", ["", "/proxy"])
 def test_route_stops_reading_a_chunked_body_at_the_cap(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, root_path: str
 ) -> None:
     """The body bound applies while reading, before the route sees any bytes."""
     module = _import_proxy_main(monkeypatch, tmp_path, "http://127.0.0.1:2465/v1", safe_mode=False)
@@ -590,10 +639,10 @@ def test_route_stops_reading_a_chunked_body_at_the_cap(
         "http_version": "1.1",
         "method": "POST",
         "scheme": "http",
-        "path": "/v1/systemone",
-        "raw_path": b"/v1/systemone",
+        "path": f"{root_path}/v1/systemone",
+        "raw_path": f"{root_path}/v1/systemone".encode(),
         "query_string": b"",
-        "root_path": "",
+        "root_path": root_path,
         "headers": [
             (b"host", b"127.0.0.1"),
             (b"authorization", b"Bearer proxy-token"),

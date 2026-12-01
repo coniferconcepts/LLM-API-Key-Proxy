@@ -1257,9 +1257,16 @@ async def systemone(
 ):
     """Clef-only Ollama Cloud structured decision call; the body is returned unchanged."""
     try:
-        raw_body = await request.body()
-        if len(raw_body) > SYSTEMONE_MAX_BODY_BYTES:
-            raise SystemoneError(413, "systemone_input_too_large")
+        # Capped while reading, so the bound holds even where the middleware is bypassed
+        # (for example a mounted root_path).
+        chunks: list[bytes] = []
+        size = 0
+        async for chunk in request.stream():
+            size += len(chunk)
+            if size > SYSTEMONE_MAX_BODY_BYTES:
+                raise SystemoneError(413, "systemone_input_too_large")
+            chunks.append(chunk)
+        raw_body = b"".join(chunks)
         try:
             payload = json.loads(raw_body)
         except (ValueError, UnicodeDecodeError):
