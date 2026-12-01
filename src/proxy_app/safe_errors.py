@@ -135,21 +135,39 @@ def handle_credential_failure(
     return response
 
 
-def terminal_completion_error_response(response: Any) -> JSONResponse | None:
-    if not isinstance(response, dict) or not isinstance(response.get("error"), dict):
+def terminal_completion_error_response(
+    response: Any,
+    logger: FinalResponseLogger | None = None,
+) -> JSONResponse | None:
+    if response is None:
+        status = 502
+        content = {"detail": public_error_detail(status)}
+    elif isinstance(response, dict) and "error" in response:
+        # Any error payload is terminal, including malformed ones (string errors).
+        error = response["error"] if isinstance(response["error"], dict) else {}
+        raw_status = error.get("status")
+        classification = classify_credential_failure("proxy_all_credentials_exhausted")
+        if (
+            error.get("type") == classification.error_type
+            and error.get("code") == classification.code
+            and type(raw_status) is int
+            and raw_status == classification.status
+        ):
+            status = classification.status
+            content = response
+        else:
+            if error.get("type") == "proxy_timeout":
+                status = 504
+            elif type(raw_status) is int and raw_status in {500, 502, 503, 504}:
+                status = raw_status
+            else:
+                status = 502
+            content = {"detail": public_error_detail(status)}
+    else:
         return None
-    error = response["error"]
-    classification = classify_credential_failure("proxy_all_credentials_exhausted")
-    if (
-        error.get("type") != classification.error_type
-        or error.get("code") != classification.code
-        or error.get("status") != classification.status
-    ):
-        return None
-    return credential_failure_response(
-        "proxy_all_credentials_exhausted",
-        content=response,
-    )
+    if logger is not None:
+        logger.log_final_response(status_code=status, headers=None, body=content)
+    return JSONResponse(status_code=status, content=content)
 
 
 class SafeUnhandledErrorMiddleware:
