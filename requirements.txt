@@ -12,14 +12,15 @@ python-dotenv==1.2.2
 # A library for calling LLM APIs with a consistent format.
 # Avoid 1.82.7 and 1.82.8: those releases were compromised via litellm_init.pth.
 # GH#17 P0: floor LiteLLM >=1.84.0 (advisories GHSA-4xpc-pv4p-pm3w, GHSA-7488-6r32-c95q).
-# 1.100.4 (GHSA-7hp6-4w63-5g45); 1.96.2 was the vendor-EOL hop onto a still-supported minor. Not GHSA-3cv6 closure
+# 1.100.4 clears GHSA-7hp6-4w63-5g45 (LiteLLM Proxy only; we do not run Proxy); 1.96.2 was
+# the vendor-EOL hop onto a still-supported minor. Not GHSA-3cv6 closure
 # (that advisory is LiteLLM Proxy is_request_body_safe; we do not run Proxy).
 litellm==1.100.4
 
 filelock==3.32.0
 httpx==0.28.1
 aiofiles==24.1.0
-# LiteLLM 1.96.x requires aiohttp>=3.14.2,<4; GH#17 floor is 3.14.1+ (use 3.14.4 for the 2026-12 aiohttp advisories).
+# LiteLLM 1.100.x requires aiohttp>=3.14.2,<4; GH#17 floor is 3.14.1+ (use 3.14.4 for the 2026-12 aiohttp advisories).
 aiohttp==3.14.4
 
 colorlog==6.9.0
