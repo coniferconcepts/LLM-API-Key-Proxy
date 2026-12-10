@@ -4,7 +4,6 @@
 import asyncio
 from contextlib import aclosing
 import fnmatch
-import functools
 import json
 import re
 import codecs
@@ -57,7 +56,7 @@ from .client_stream_guard import (
 )
 from .gemini_safety_settings import apply_default_safety_settings
 from .stream_cleanup import close_stream_with_timeout
-from .stream_fail_closed import fail_closed_stream
+from .stream_fail_closed import midstream_guard
 from .routing_policy import RouteDecision, RoutingPolicy, RoutingPolicyError
 from .transaction_logger import TransactionLogger
 from .utils.paths import get_default_root, get_logs_dir, get_oauth_dir
@@ -2187,6 +2186,8 @@ class RotatingClient:
         error_accumulator = RequestErrorAccumulator()
         error_accumulator.model = model
         error_accumulator.provider = provider
+        # Bookkeeping for a failure after the first chunk (stream_fail_closed.py).
+        fail_closed = midstream_guard(self, provider, credentials_for_provider, tried_creds)
 
         try:
             while len(tried_creds) < len(credentials_for_provider) and time.time() < deadline:
@@ -2318,19 +2319,7 @@ class RotatingClient:
                                 logged_stream = self._transaction_logging_stream_wrapper(
                                     stream_generator, transaction_logger, kwargs
                                 )
-                                logged_stream = fail_closed_stream(
-                                    logged_stream,
-                                    current_cred,
-                                    model,
-                                    provider,
-                                    self.usage_manager,
-                                    on_rotatable_error=functools.partial(
-                                        self._maybe_start_provider_cooldown_on_rate_limit,
-                                        provider=provider,
-                                        credentials_for_provider=credentials_for_provider,
-                                        tried_creds=tried_creds,
-                                    ),
-                                )
+                                logged_stream = fail_closed(logged_stream, current_cred, model)
 
                                 async with aclosing(logged_stream):
                                     async for chunk in logged_stream:
@@ -2588,19 +2577,7 @@ class RotatingClient:
                             logged_stream = self._transaction_logging_stream_wrapper(
                                 stream_generator, transaction_logger, kwargs
                             )
-                            logged_stream = fail_closed_stream(
-                                logged_stream,
-                                current_cred,
-                                model,
-                                provider,
-                                self.usage_manager,
-                                on_rotatable_error=functools.partial(
-                                    self._maybe_start_provider_cooldown_on_rate_limit,
-                                    provider=provider,
-                                    credentials_for_provider=credentials_for_provider,
-                                    tried_creds=tried_creds,
-                                ),
-                            )
+                            logged_stream = fail_closed(logged_stream, current_cred, model)
 
                             async with aclosing(logged_stream):
                                 async for chunk in logged_stream:

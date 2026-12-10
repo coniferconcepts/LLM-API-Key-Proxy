@@ -1,5 +1,6 @@
 """Fail closed after a streaming response has yielded a chunk."""
 
+import functools
 import json
 import logging
 from contextlib import aclosing
@@ -77,3 +78,23 @@ async def fail_closed_stream(
         )
         yield f"data: {json.dumps(build_public_stream_error('internal_error'))}\n\n"
         yield "data: [DONE]\n\n"
+
+
+def midstream_guard(client, provider, credentials_for_provider, tried_creds):
+    """Bind fail_closed_stream to one request: the client's usage manager and its
+    peer-aware provider cooldown for this request's credentials and tried set."""
+
+    async def cooldown(classified_error):
+        await client._maybe_start_provider_cooldown_on_rate_limit(
+            provider=provider,
+            credentials_for_provider=credentials_for_provider,
+            tried_creds=tried_creds,
+            classified_error=classified_error,
+        )
+
+    return functools.partial(
+        fail_closed_stream,
+        provider=provider,
+        usage_manager=client.usage_manager,
+        on_rotatable_error=cooldown,
+    )
