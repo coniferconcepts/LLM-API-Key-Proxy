@@ -171,3 +171,106 @@ async def test_midstream_bookkeeping_failure_still_stops_without_replaying(
     client.usage_manager.acquire_key.assert_awaited_once()
     assert client.usage_manager.record_failure.await_count == (1 if broken == "record" else 0)
     client.usage_manager.release_key.assert_awaited_once_with("first-credential", _MODEL)
+
+
+def context_window_error():
+    request = client_module.httpx.Request("POST", "https://synthetic.invalid/v1/chat")
+    upstream_response = client_module.httpx.Response(
+        400,
+        request=request,
+        text='{"error":{"message":"private-provider-detail context_length exceeded"}}',
+    )
+    return client_module.httpx.HTTPStatusError("400", request=request, response=upstream_response)
+
+
+def assert_terminated_after_first_chunk(chunks):
+    assert len(chunks) == 3
+    assert "part-0" in chunks[0]
+    terminal = json.loads(chunks[1].removeprefix("data: "))
+    assert terminal == client_module.build_public_stream_error("internal_error")
+    assert chunks[2] == "data: [DONE]\n\n"
+    assert "private-provider-detail" not in "".join(chunks)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("make_error", "error_type"),
+    [
+        (
+            lambda: client_module.litellm.BadRequestError(
+                message="private-provider-detail bad request",
+                llm_provider="synthetic",
+                model=_MODEL,
+            ),
+            "invalid_request",
+        ),
+        (context_window_error, "context_window_exceeded"),
+    ],
+    ids=["invalid_request", "context_window_exceeded"],
+)
+async def test_midstream_non_rotatable_error_leaves_key_healthy(
+    streaming_client, monkeypatch, make_error, error_type
+):
+    # A bad client request after the first chunk is not the key's fault (opencode-router#56 r4).
+    client, upstream = streaming_client
+    error = make_error()
+    assert client_module.classify_error(error, provider="synthetic").error_type == error_type
+    cooldown = AsyncMock(return_value=False)
+    monkeypatch.setattr(client, "_maybe_start_provider_cooldown_on_rate_limit", cooldown)
+    upstream.side_effect = [response(1, error), response(1)]
+
+    chunks = await collect(client)
+
+    assert_terminated_after_first_chunk(chunks)
+    upstream.assert_awaited_once()
+    client.usage_manager.record_failure.assert_not_awaited()
+    cooldown.assert_not_awaited()
+    client.usage_manager.release_key.assert_awaited_once_with("first-credential", _MODEL)
+
+
+@pytest.mark.asyncio
+async def test_midstream_quota_error_goes_through_provider_cooldown(streaming_client, monkeypatch):
+    client, upstream = streaming_client
+    error = client_module.litellm.RateLimitError(
+        message="private-provider-detail quota exceeded", llm_provider="synthetic", model=_MODEL
+    )
+    cooldown = AsyncMock(return_value=False)
+    monkeypatch.setattr(client, "_maybe_start_provider_cooldown_on_rate_limit", cooldown)
+    upstream.side_effect = [response(1, error), response(1)]
+
+    chunks = await collect(client)
+
+    assert_terminated_after_first_chunk(chunks)
+    upstream.assert_awaited_once()
+    cooldown.assert_awaited_once()
+    kwargs = cooldown.await_args.kwargs
+    assert kwargs["provider"] == "synthetic"
+    assert kwargs["credentials_for_provider"] == ["first-credential", "second-credential"]
+    assert set(kwargs["tried_creds"]) == {"first-credential"}
+    assert kwargs["classified_error"].error_type == "quota_exceeded"
+    assert kwargs["classified_error"].original_exception is error
+    client.usage_manager.record_failure.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_midstream_rate_limit_on_last_key_starts_provider_cooldown(
+    streaming_client, monkeypatch
+):
+    client, upstream = streaming_client
+    client.all_credentials = {"synthetic": ["first-credential"]}
+    client.usage_manager.acquire_key.side_effect = ["first-credential"]
+    start_cooldown = AsyncMock()
+    # The admission fixture's cooldown manager never cools; add the call we assert on.
+    monkeypatch.setattr(client.cooldown_manager, "start_cooldown", start_cooldown, raising=False)
+    error = client_module.litellm.RateLimitError(
+        message="private-provider-detail slow down", llm_provider="synthetic", model=_MODEL
+    )
+    assert client_module.classify_error(error, provider="synthetic").error_type == "rate_limit"
+    upstream.side_effect = [response(1, error)]
+
+    chunks = await collect(client)
+
+    assert_terminated_after_first_chunk(chunks)
+    upstream.assert_awaited_once()
+    start_cooldown.assert_awaited_once_with("synthetic", 60)
+    client.usage_manager.record_failure.assert_awaited_once()

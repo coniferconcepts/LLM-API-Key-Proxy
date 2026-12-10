@@ -4,6 +4,7 @@
 import asyncio
 from contextlib import aclosing
 import fnmatch
+import functools
 import json
 import re
 import codecs
@@ -2318,7 +2319,17 @@ class RotatingClient:
                                     stream_generator, transaction_logger, kwargs
                                 )
                                 logged_stream = fail_closed_stream(
-                                    logged_stream, current_cred, model, provider, self.usage_manager
+                                    logged_stream,
+                                    current_cred,
+                                    model,
+                                    provider,
+                                    self.usage_manager,
+                                    on_rotatable_error=functools.partial(
+                                        self._maybe_start_provider_cooldown_on_rate_limit,
+                                        provider=provider,
+                                        credentials_for_provider=credentials_for_provider,
+                                        tried_creds=tried_creds,
+                                    ),
                                 )
 
                                 async with aclosing(logged_stream):
@@ -2578,7 +2589,17 @@ class RotatingClient:
                                 stream_generator, transaction_logger, kwargs
                             )
                             logged_stream = fail_closed_stream(
-                                logged_stream, current_cred, model, provider, self.usage_manager
+                                logged_stream,
+                                current_cred,
+                                model,
+                                provider,
+                                self.usage_manager,
+                                on_rotatable_error=functools.partial(
+                                    self._maybe_start_provider_cooldown_on_rate_limit,
+                                    provider=provider,
+                                    credentials_for_provider=credentials_for_provider,
+                                    tried_creds=tried_creds,
+                                ),
                             )
 
                             async with aclosing(logged_stream):
