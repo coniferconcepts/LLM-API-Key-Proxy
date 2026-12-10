@@ -200,6 +200,7 @@ with _console.status("[dim]Initializing proxy core...", spinner="dots"):
         validate_internal_request,
     )
     from rotator_library.credential_manager import CredentialManager
+    from proxy_app.systemone_route import systemone_router
     from rotator_library.provider_config import (
         discover_api_keys_from_env,
         normalize_credential_provider,
@@ -336,9 +337,7 @@ print(
 
 # Clear screen and reprint header for clean startup view
 # This pushes loading messages up (still in scroll history) but shows a clean final screen
-import os as _os_module
-
-_os_module.system("cls" if _os_module.name == "nt" else "clear")
+os.system("cls" if os.name == "nt" else "clear")
 
 # Reprint header
 print("━" * 70)
@@ -1240,6 +1239,9 @@ async def anthropic_count_tokens(
         raise _safe_http_exception(500, "Anthropic token count", e)
 
 
+app.include_router(systemone_router(verify_api_key, reject_non_chat_inference_in_safe_mode))
+
+
 @app.post("/v1/embeddings")
 async def embeddings(
     request: Request,
@@ -1476,8 +1478,7 @@ async def get_quota_stats(
     """
     _ensure_local_transport_configuration_current()
     try:
-        stats = await client.get_quota_stats(provider_filter=provider)
-        return stats
+        return await client.get_quota_stats(provider_filter=provider)
     except Exception as e:
         raise _safe_http_exception(500, "Quota stats", e)
 
