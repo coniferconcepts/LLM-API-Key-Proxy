@@ -17,11 +17,9 @@ on:
         type: string
 
 jobs:
-  review-pr:
+  bot-config:
     # Bot check is in the issue_comment branch - workflow shows "skipped" for bot comments
     if: |
-      secrets.BOT_APP_ID != '' &&
-      secrets.BOT_PRIVATE_KEY != '' &&
       (
         github.event_name == 'workflow_dispatch' ||
         (github.event.action == 'opened' && github.event.pull_request.draft == false) ||
@@ -36,6 +34,19 @@ jobs:
           (contains(github.event.comment.body, '/mirrobot-review') || contains(github.event.comment.body, '/mirrobot_review'))
         )
       )
+    permissions: {}
+    runs-on: ubuntu-latest
+    outputs:
+      configured: ${{ steps.check.outputs.configured }}
+    steps:
+      - id: check
+        env:
+          CONFIGURED: ${{ secrets.BOT_APP_ID != '' && secrets.BOT_PRIVATE_KEY != '' }}
+        run: echo "configured=$CONFIGURED" >> "$GITHUB_OUTPUT"
+
+  review-pr:
+    needs: bot-config
+    if: needs.bot-config.outputs.configured == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -100,6 +111,9 @@ jobs:
       - name: Checkout repository
         if: github.event_name != 'issue_comment' || steps.validate.outputs.should_proceed == 'true'
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
 
       - name: Bot Setup
         if: github.event_name != 'issue_comment' || steps.validate.outputs.should_proceed == 'true'
@@ -514,7 +528,6 @@ jobs:
             echo "$resolved_sha" > last_review_sha.txt
             # Keep is_first_review as previously set (default false unless none found)
           else
-            if [ "${{ steps.review_type.outputs.is_first_review }}" != "true" ]; then :; fi
             echo "Could not determine last reviewed SHA automatically. Agent will need to identify the last summary in-session."
             echo "last_reviewed_sha=" >> $GITHUB_OUTPUT
             echo "" > last_review_sha.txt
@@ -526,13 +539,14 @@ jobs:
         if: github.event_name != 'issue_comment' || steps.validate.outputs.should_proceed == 'true'
         run: cp .github/prompts/pr-review.md /tmp/pr-review.md
 
-      - name: Checkout PR head
+      - name: Fetch PR objects without changing the trusted worktree
         if: github.event_name != 'issue_comment' || steps.validate.outputs.should_proceed == 'true'
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ env.PR_HEAD_SHA }}
-          token: ${{ steps.setup.outputs.token }}
-          fetch-depth: 0  # Full history needed for diff generation
+        env:
+          REVIEW_SHA: ${{ env.PR_HEAD_SHA }}
+        run: |
+          [[ "$REVIEW_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          git fetch --no-tags --no-recurse-submodules origin "$REVIEW_SHA"
+          git cat-file -e "$REVIEW_SHA^{commit}"
 
       - name: Generate PR Diff for First Review
         if: (github.event_name != 'issue_comment' || steps.validate.outputs.should_proceed == 'true') && steps.review_type.outputs.is_first_review == 'true'

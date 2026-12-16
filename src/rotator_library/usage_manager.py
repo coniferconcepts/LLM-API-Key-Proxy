@@ -6,17 +6,41 @@ import os
 import time
 import logging
 import asyncio
-import random
-from datetime import date, datetime, timezone, time as dt_time
+from datetime import datetime, timezone, time as dt_time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Dict, List, Literal, Optional, Set, Tuple, Union
 import aiofiles
 import litellm
 
 from .error_handler import ClassifiedError, NoAvailableKeysError, mask_credential
+from .pricing import completion_cost_or_unknown
+from .cooldown_manager import remaining_budget_seconds
 from .providers import PROVIDER_PLUGINS
 from .utils.resilient_io import ResilientStateWriter
 from .utils.paths import get_data_file
+from .usage_persistence import (
+    project_quota_stats_credentials as project_quota_stats_credentials,
+    add_readable_timestamps,
+    serialize_cycle_state,
+    safe_usage_data_for_persistence,
+)
+from .usage_concurrency import (
+    OLLAMA_CLOUD_PROVIDER,
+    ProviderPoolTracker,
+    active_requests,
+    enforce_admission_limits,
+    provider_from_model,
+    provider_pool_capacity,
+    reserve_ollama_cloud_slot,
+)
+from .usage_custom_caps import (
+    model_quota_group_for_provider,
+    resolve_custom_cap_config,
+    resolve_custom_cap_max,
+)
+from .usage_recovery import restore_usage
+from .usage_provider_state import provider_from_credential
+from .usage_selection import select_weighted_random
 from .config import (
     DEFAULT_FAIR_CYCLE_DURATION,
     DEFAULT_EXHAUSTION_COOLDOWN_THRESHOLD,
@@ -33,6 +57,13 @@ lib_logger = logging.getLogger("rotator_library")
 lib_logger.propagate = False
 if not lib_logger.handlers:
     lib_logger.addHandler(logging.NullHandler())
+
+
+def _active_key_block(key_data: Dict[str, Any], now: float) -> float:
+    """Latest of generic key cooldown and GO-usage cooldown. Never mixes provenance."""
+    key_cd = key_data.get("key_cooldown_until") or 0
+    go_cd = key_data.get("go_usage_cooldown_until") or 0
+    return max(float(key_cd), float(go_cd))
 
 
 class UsageManager:
@@ -73,9 +104,7 @@ class UsageManager:
         provider_rotation_modes: Optional[Dict[str, str]] = None,
         provider_plugins: Optional[Dict[str, Any]] = None,
         priority_multipliers: Optional[Dict[str, Dict[int, int]]] = None,
-        priority_multipliers_by_mode: Optional[
-            Dict[str, Dict[str, Dict[int, int]]]
-        ] = None,
+        priority_multipliers_by_mode: Optional[Dict[str, Dict[str, Dict[int, int]]]] = None,
         sequential_fallback_multipliers: Optional[Dict[str, int]] = None,
         fair_cycle_enabled: Optional[Dict[str, bool]] = None,
         fair_cycle_tracking_mode: Optional[Dict[str, str]] = None,
@@ -85,6 +114,7 @@ class UsageManager:
         custom_caps: Optional[
             Dict[str, Dict[Union[int, Tuple[int, ...], str], Dict[str, Dict[str, Any]]]]
         ] = None,
+        credentials: tuple[str, ...] = (),
     ):
         """
         Initialize the UsageManager.
@@ -155,6 +185,8 @@ class UsageManager:
         self._cycle_exhausted: Dict[str, Dict[str, Dict[str, Dict[str, Any]]]] = {}
 
         self._data_lock = asyncio.Lock()
+        self._provider_pool = ProviderPoolTracker()
+        self._credentials = credentials
         self._usage_data: Optional[Dict] = None
         self._initialized = asyncio.Event()
         self._init_lock = asyncio.Lock()
@@ -165,11 +197,10 @@ class UsageManager:
         # Resilient writer for usage data persistence
         self._state_writer = ResilientStateWriter(file_path, lib_logger)
 
+        self.daily_reset_time_utc: dt_time | None
         if daily_reset_time_utc:
             hour, minute = map(int, daily_reset_time_utc.split(":"))
-            self.daily_reset_time_utc = dt_time(
-                hour=hour, minute=minute, tzinfo=timezone.utc
-            )
+            self.daily_reset_time_utc = dt_time(hour=hour, minute=minute, tzinfo=timezone.utc)
         else:
             self.daily_reset_time_utc = None
 
@@ -231,7 +262,8 @@ class UsageManager:
         Returns:
             Duration in seconds (default 86400 = 24 hours)
         """
-        return self.fair_cycle_duration.get(provider, DEFAULT_FAIR_CYCLE_DURATION)
+        duration: int = self.fair_cycle_duration.get(provider, DEFAULT_FAIR_CYCLE_DURATION)
+        return duration
 
     def _get_exhaustion_cooldown_threshold(self, provider: str) -> int:
         """
@@ -242,9 +274,10 @@ class UsageManager:
         Returns:
             Threshold in seconds (default 300 = 5 minutes)
         """
-        return self.exhaustion_cooldown_threshold.get(
+        threshold: int = self.exhaustion_cooldown_threshold.get(
             provider, DEFAULT_EXHAUSTION_COOLDOWN_THRESHOLD
         )
+        return threshold
 
     # =========================================================================
     # CUSTOM CAPS HELPERS
@@ -256,87 +289,16 @@ class UsageManager:
         tier_priority: int,
         model: str,
     ) -> Optional[Dict[str, Any]]:
-        """
-        Get custom cap config for a provider/tier/model combination.
-
-        Resolution order:
-        1. tier + model (exact match)
-        2. tier + group (model's quota group)
-        3. "default" + model
-        4. "default" + group
-
-        Args:
-            provider: Provider name
-            tier_priority: Credential's priority level
-            model: Model name (with provider prefix)
-
-        Returns:
-            Cap config dict or None if no custom cap applies
-        """
-        provider_caps = self.custom_caps.get(provider)
-        if not provider_caps:
-            return None
-
-        # Strip provider prefix from model
         clean_model = model.split("/")[-1] if "/" in model else model
+        return resolve_custom_cap_config(  # type: ignore[no-any-return]
+            self.custom_caps.get(provider),
+            tier_priority=tier_priority,
+            clean_model=clean_model,
+            group=self._get_model_quota_group_by_provider(provider, model),
+        )
 
-        # Get quota group for this model
-        group = self._get_model_quota_group_by_provider(provider, model)
-
-        # Try to find matching tier config
-        tier_config = None
-        default_config = None
-
-        for tier_key, models_config in provider_caps.items():
-            if tier_key == "default":
-                default_config = models_config
-                continue
-
-            # Check if this tier_key matches our priority
-            if isinstance(tier_key, int) and tier_key == tier_priority:
-                tier_config = models_config
-                break
-            elif isinstance(tier_key, tuple) and tier_priority in tier_key:
-                tier_config = models_config
-                break
-
-        # Resolution order for tier config
-        if tier_config:
-            # Try model first
-            if clean_model in tier_config:
-                return tier_config[clean_model]
-            # Try group
-            if group and group in tier_config:
-                return tier_config[group]
-
-        # Resolution order for default config
-        if default_config:
-            # Try model first
-            if clean_model in default_config:
-                return default_config[clean_model]
-            # Try group
-            if group and group in default_config:
-                return default_config[group]
-
-        return None
-
-    def _get_model_quota_group_by_provider(
-        self, provider: str, model: str
-    ) -> Optional[str]:
-        """
-        Get quota group for a model using provider name instead of credential.
-
-        Args:
-            provider: Provider name
-            model: Model name
-
-        Returns:
-            Group name or None
-        """
-        plugin_instance = self._get_provider_instance(provider)
-        if plugin_instance and hasattr(plugin_instance, "get_model_quota_group"):
-            return plugin_instance.get_model_quota_group(model)
-        return None
+    def _get_model_quota_group_by_provider(self, provider: str, model: str) -> Optional[str]:
+        return model_quota_group_for_provider(self._get_provider_instance(provider), model)  # type: ignore[no-any-return]
 
     def _resolve_custom_cap_max(
         self,
@@ -345,52 +307,7 @@ class UsageManager:
         cap_config: Dict[str, Any],
         actual_max: Optional[int],
     ) -> Optional[int]:
-        """
-        Resolve custom cap max_requests value, handling percentages and clamping.
-
-        Args:
-            provider: Provider name
-            model: Model name (for logging)
-            cap_config: Custom cap configuration
-            actual_max: Actual API max requests (may be None if unknown)
-
-        Returns:
-            Resolved cap value (clamped), or None if can't be calculated
-        """
-        max_requests = cap_config.get("max_requests")
-        if max_requests is None:
-            return None
-
-        # Handle percentage
-        if isinstance(max_requests, str) and max_requests.endswith("%"):
-            if actual_max is None:
-                lib_logger.warning(
-                    f"Custom cap '{max_requests}' for {provider}/{model} requires known max_requests. "
-                    f"Skipping until quota baseline is fetched. Use absolute value for immediate enforcement."
-                )
-                return None
-            try:
-                percentage = float(max_requests.rstrip("%")) / 100.0
-                calculated = int(actual_max * percentage)
-            except ValueError:
-                lib_logger.warning(
-                    f"Invalid percentage cap '{max_requests}' for {provider}/{model}"
-                )
-                return None
-        else:
-            # Absolute value
-            try:
-                calculated = int(max_requests)
-            except (ValueError, TypeError):
-                lib_logger.warning(
-                    f"Invalid cap value '{max_requests}' for {provider}/{model}"
-                )
-                return None
-
-        # Clamp to actual max (can only be MORE restrictive)
-        if actual_max is not None:
-            return min(calculated, actual_max)
-        return calculated
+        return resolve_custom_cap_max(provider, model, cap_config, actual_max)  # type: ignore[no-any-return]
 
     def _calculate_custom_cooldown_until(
         self,
@@ -463,6 +380,8 @@ class UsageManager:
             return False
 
         # Get model data for actual max and timing info
+        if self._usage_data is None:
+            return False
         key_data = self._usage_data.get(credential, {})
         model_data = key_data.get("models", {}).get(model, {})
         actual_max = model_data.get("quota_max_requests")
@@ -470,9 +389,7 @@ class UsageManager:
         natural_reset_ts = model_data.get("quota_reset_ts")
 
         # Resolve custom cap max
-        custom_max = self._resolve_custom_cap_max(
-            provider, model, cap_config, actual_max
-        )
+        custom_max = self._resolve_custom_cap_max(provider, model, cap_config, actual_max)
         if custom_max is None:
             return False
 
@@ -528,9 +445,7 @@ class UsageManager:
             if self._is_fair_cycle_enabled(provider, rotation_mode):
                 tier_key = self._get_tier_key(provider, priority)
                 tracking_key = self._get_tracking_key(credential, model, provider)
-                self._mark_credential_exhausted(
-                    credential, provider, tier_key, tracking_key
-                )
+                self._mark_credential_exhausted(credential, provider, tier_key, tracking_key)
 
         return True
 
@@ -582,7 +497,7 @@ class UsageManager:
         plugin_instance = self._get_provider_instance(provider)
         if plugin_instance and hasattr(plugin_instance, "get_credential_priority"):
             priority = plugin_instance.get_credential_priority(credential)
-            if priority is not None:
+            if isinstance(priority, int):
                 return priority
         return 999
 
@@ -595,9 +510,7 @@ class UsageManager:
         Returns:
             Cycle data dict or None if not exists
         """
-        return (
-            self._cycle_exhausted.get(provider, {}).get(tier_key, {}).get(tracking_key)
-        )
+        return self._cycle_exhausted.get(provider, {}).get(tier_key, {}).get(tracking_key)
 
     def _ensure_cycle_structure(
         self, provider: str, tier_key: str, tracking_key: str
@@ -663,9 +576,7 @@ class UsageManager:
             return False
         return credential in cycle_data.get("exhausted", set())
 
-    def _is_cycle_expired(
-        self, provider: str, tier_key: str, tracking_key: str
-    ) -> bool:
+    def _is_cycle_expired(self, provider: str, tier_key: str, tracking_key: str) -> bool:
         """
         Check if the current cycle has exceeded its duration.
         """
@@ -673,7 +584,7 @@ class UsageManager:
         if cycle_data is None:
             return False
         cycle_started = cycle_data.get("cycle_started_at")
-        if cycle_started is None:
+        if not isinstance(cycle_started, (int, float)):
             return False
         duration = self._get_fair_cycle_duration(provider)
         return time.time() >= cycle_started + duration
@@ -705,9 +616,7 @@ class UsageManager:
         # If available credentials are provided, reset when none remain usable
         if available_not_on_cooldown is not None:
             has_available = any(
-                not self._is_credential_exhausted_in_cycle(
-                    cred, provider, tier_key, tracking_key
-                )
+                not self._is_credential_exhausted_in_cycle(cred, provider, tier_key, tracking_key)
                 for cred in available_not_on_cooldown
             )
             if not has_available and len(all_credentials_in_tier) > 0:
@@ -715,10 +624,7 @@ class UsageManager:
 
         exhausted = cycle_data.get("exhausted", set())
         # All must be exhausted (and there must be at least one credential)
-        return (
-            len(exhausted) >= len(all_credentials_in_tier)
-            and len(all_credentials_in_tier) > 0
-        )
+        return len(exhausted) >= len(all_credentials_in_tier) and len(all_credentials_in_tier) > 0
 
     def _reset_cycle(self, provider: str, tier_key: str, tracking_key: str) -> None:
         """
@@ -760,11 +666,7 @@ class UsageManager:
             # Within-tier: only credentials with matching priority
             priority = int(tier_key)
             if credential_priorities:
-                return [
-                    k
-                    for k in available_keys
-                    if credential_priorities.get(k, 999) == priority
-                ]
+                return [k for k in available_keys if credential_priorities.get(k, 999) == priority]
             return list(available_keys)
 
     def _count_fair_cycle_excluded(
@@ -788,15 +690,11 @@ class UsageManager:
         """
         count = 0
         for cred in candidates:
-            if self._is_credential_exhausted_in_cycle(
-                cred, provider, tier_key, tracking_key
-            ):
+            if self._is_credential_exhausted_in_cycle(cred, provider, tier_key, tracking_key):
                 count += 1
         return count
 
-    def _get_priority_multiplier(
-        self, provider: str, priority: int, rotation_mode: str
-    ) -> int:
+    def _get_priority_multiplier(self, provider: str, priority: int, rotation_mode: str) -> int:
         """
         Get the concurrency multiplier for a provider/priority/mode combination.
 
@@ -837,86 +735,8 @@ class UsageManager:
         return 1
 
     def _get_provider_from_credential(self, credential: str) -> Optional[str]:
-        """
-        Extract provider name from credential path or identifier.
-
-        Supports multiple credential formats:
-        - OAuth: "oauth_creds/antigravity_oauth_15.json" -> "antigravity"
-        - OAuth: "C:\\...\\oauth_creds\\gemini_cli_oauth_1.json" -> "gemini_cli"
-        - OAuth filename only: "antigravity_oauth_1.json" -> "antigravity"
-        - API key style: extracted from model names in usage data (e.g., "firmware/model" -> "firmware")
-
-        Args:
-            credential: The credential identifier (path or key)
-
-        Returns:
-            Provider name string or None if cannot be determined
-        """
-        import re
-
-        # Pattern: env:// URI format (e.g., "env://antigravity/1" -> "antigravity")
-        if credential.startswith("env://"):
-            parts = credential[6:].split("/")  # Remove "env://" prefix
-            if parts and parts[0]:
-                return parts[0].lower()
-            # Malformed env:// URI (empty provider name)
-            lib_logger.warning(f"Malformed env:// credential URI: {credential}")
-            return None
-
-        # Normalize path separators
-        normalized = credential.replace("\\", "/")
-
-        # Pattern: path ending with {provider}_oauth_{number}.json
-        match = re.search(r"/([a-z_]+)_oauth_\d+\.json$", normalized, re.IGNORECASE)
-        if match:
-            return match.group(1).lower()
-
-        # Pattern: oauth_creds/{provider}_...
-        match = re.search(r"oauth_creds/([a-z_]+)_", normalized, re.IGNORECASE)
-        if match:
-            return match.group(1).lower()
-
-        # Pattern: filename only {provider}_oauth_{number}.json (no path)
-        match = re.match(r"([a-z_]+)_oauth_\d+\.json$", normalized, re.IGNORECASE)
-        if match:
-            return match.group(1).lower()
-
-        # Pattern: API key prefixes for specific providers
-        # These are raw API keys with recognizable prefixes
-        api_key_prefixes = {
-            "sk-nano-": "nanogpt",
-            "sk-or-": "openrouter",
-            "sk-ant-": "anthropic",
-        }
-        for prefix, provider in api_key_prefixes.items():
-            if credential.startswith(prefix):
-                return provider
-
-        # Fallback: For raw API keys, extract provider from model names in usage data
-        # This handles providers like firmware, chutes, nanogpt that use credential-level quota
-        if self._usage_data and credential in self._usage_data:
-            cred_data = self._usage_data[credential]
-
-            # Check "models" section first (for per_model mode and quota tracking)
-            models_data = cred_data.get("models", {})
-            if models_data:
-                # Get first model name and extract provider prefix
-                first_model = next(iter(models_data.keys()), None)
-                if first_model and "/" in first_model:
-                    provider = first_model.split("/")[0].lower()
-                    return provider
-
-            # Fallback to "daily" section (legacy structure)
-            daily_data = cred_data.get("daily", {})
-            daily_models = daily_data.get("models", {})
-            if daily_models:
-                # Get first model name and extract provider prefix
-                first_model = next(iter(daily_models.keys()), None)
-                if first_model and "/" in first_model:
-                    provider = first_model.split("/")[0].lower()
-                    return provider
-
-        return None
+        provider = provider_from_credential(credential, self._usage_data)
+        return provider if isinstance(provider, str) else None
 
     def _get_provider_instance(self, provider: str) -> Optional[Any]:
         """
@@ -957,10 +777,13 @@ class UsageManager:
             or None to use default daily reset.
         """
         provider = self._get_provider_from_credential(credential)
+        if provider is None:
+            return None
         plugin_instance = self._get_provider_instance(provider)
 
         if plugin_instance and hasattr(plugin_instance, "get_usage_reset_config"):
-            return plugin_instance.get_usage_reset_config(credential)
+            config = plugin_instance.get_usage_reset_config(credential)
+            return config if isinstance(config, dict) else None
 
         return None
 
@@ -989,10 +812,13 @@ class UsageManager:
             Group name (e.g., "claude") or None if not grouped
         """
         provider = self._get_provider_from_credential(credential)
+        if provider is None:
+            return None
         plugin_instance = self._get_provider_instance(provider)
 
         if plugin_instance and hasattr(plugin_instance, "get_model_quota_group"):
-            return plugin_instance.get_model_quota_group(model)
+            group = plugin_instance.get_model_quota_group(model)
+            return group if isinstance(group, str) else None
 
         return None
 
@@ -1013,6 +839,8 @@ class UsageManager:
             (e.g., ["antigravity/claude-sonnet-4.5", "antigravity/claude-opus-4.5"])
         """
         provider = self._get_provider_from_credential(credential)
+        if provider is None:
+            return []
         plugin_instance = self._get_provider_instance(provider)
 
         if plugin_instance and hasattr(plugin_instance, "get_models_in_quota_group"):
@@ -1047,10 +875,13 @@ class UsageManager:
             Weight multiplier (default 1 if not configured)
         """
         provider = self._get_provider_from_credential(credential)
+        if provider is None:
+            return 1
         plugin_instance = self._get_provider_instance(provider)
 
         if plugin_instance and hasattr(plugin_instance, "get_model_usage_weight"):
-            return plugin_instance.get_model_usage_weight(model)
+            weight = plugin_instance.get_model_usage_weight(model)
+            return weight if isinstance(weight, int) else 1
 
         return 1
 
@@ -1069,10 +900,13 @@ class UsageManager:
             Normalized model name (provider prefix preserved if present)
         """
         provider = self._get_provider_from_credential(credential)
+        if provider is None:
+            return model
         plugin_instance = self._get_provider_instance(provider)
 
         if plugin_instance and hasattr(plugin_instance, "normalize_model_for_tracking"):
-            return plugin_instance.normalize_model_for_tracking(model)
+            normalized = plugin_instance.normalize_model_for_tracking(model)
+            return normalized if isinstance(normalized, str) else model
 
         return model
 
@@ -1103,9 +937,7 @@ class UsageManager:
         # Some providers (antigravity) count failed requests against quota
         provider = self._get_provider_from_credential(key)
         usage_field = (
-            "request_count"
-            if provider in self._REQUEST_COUNT_PROVIDERS
-            else "success_count"
+            "request_count" if provider in self._REQUEST_COUNT_PROVIDERS else "success_count"
         )
 
         # For providers with synced quota groups (antigravity), request_count
@@ -1172,9 +1004,7 @@ class UsageManager:
 
         if max_requests:
             remaining = max_requests - request_count
-            remaining_pct = (
-                int((remaining / max_requests) * 100) if max_requests > 0 else 0
-            )
+            remaining_pct = int((remaining / max_requests) * 100) if max_requests > 0 else 0
             return f"quota: {request_count}/{max_requests} [{remaining_pct}%]"
         else:
             return f"quota: {request_count}"
@@ -1193,21 +1023,23 @@ class UsageManager:
             Field name string (e.g., "5h_window", "weekly", "daily")
         """
         config = self._get_usage_reset_config(credential)
-        if config and "field_name" in config:
-            return config["field_name"]
+        field_name = config.get("field_name") if config else None
+        if isinstance(field_name, str):
+            return field_name
 
         # Check provider default
         provider = self._get_provider_from_credential(credential)
+        if provider is None:
+            return "daily"
         plugin_instance = self._get_provider_instance(provider)
 
         if plugin_instance and hasattr(plugin_instance, "get_default_usage_field_name"):
-            return plugin_instance.get_default_usage_field_name()
+            field_name = plugin_instance.get_default_usage_field_name()
+            return field_name if isinstance(field_name, str) else "daily"
 
         return "daily"
 
-    def _get_usage_count(
-        self, key: str, model: str, field: str = "success_count"
-    ) -> int:
+    def _get_usage_count(self, key: str, model: str, field: str = "success_count") -> int:
         """
         Get the current usage count for a model from the appropriate usage structure.
 
@@ -1236,75 +1068,15 @@ class UsageManager:
 
         if reset_mode == "per_model":
             # New per-model structure: key_data["models"][model][field]
-            return key_data.get("models", {}).get(model, {}).get(field, 0)
+            count = key_data.get("models", {}).get(model, {}).get(field, 0)
         else:
             # Legacy structure: key_data["daily"]["models"][model][field]
-            return (
-                key_data.get("daily", {}).get("models", {}).get(model, {}).get(field, 0)
-            )
+            count = key_data.get("daily", {}).get("models", {}).get(model, {}).get(field, 0)
+        return count if isinstance(count, int) else 0
 
     # =========================================================================
     # TIMESTAMP FORMATTING HELPERS
     # =========================================================================
-
-    def _format_timestamp_local(self, ts: Optional[float]) -> Optional[str]:
-        """
-        Format Unix timestamp as local time string with timezone offset.
-
-        Args:
-            ts: Unix timestamp or None
-
-        Returns:
-            Formatted string like "2025-12-07 14:30:17 +0100" or None
-        """
-        if ts is None:
-            return None
-        try:
-            dt = datetime.fromtimestamp(ts).astimezone()  # Local timezone
-            # Use UTC offset for conciseness (works on all platforms)
-            return dt.strftime("%Y-%m-%d %H:%M:%S %z")
-        except (OSError, ValueError, OverflowError):
-            return None
-
-    def _add_readable_timestamps(self, data: Dict) -> Dict:
-        """
-        Add human-readable timestamp fields to usage data before saving.
-
-        Adds 'window_started' and 'quota_resets' fields derived from
-        Unix timestamps for easier debugging and monitoring.
-
-        Args:
-            data: The usage data dict to enhance
-
-        Returns:
-            The same dict with readable timestamp fields added
-        """
-        for key, key_data in data.items():
-            # Handle per-model structure
-            models = key_data.get("models", {})
-            for model_name, model_stats in models.items():
-                if not isinstance(model_stats, dict):
-                    continue
-
-                # Add readable window start time
-                window_start = model_stats.get("window_start_ts")
-                if window_start:
-                    model_stats["window_started"] = self._format_timestamp_local(
-                        window_start
-                    )
-                elif "window_started" in model_stats:
-                    del model_stats["window_started"]
-
-                # Add readable reset time
-                quota_reset = model_stats.get("quota_reset_ts")
-                if quota_reset:
-                    model_stats["quota_resets"] = self._format_timestamp_local(
-                        quota_reset
-                    )
-                elif "quota_resets" in model_stats:
-                    del model_stats["quota_resets"]
-
-        return data
 
     def _sort_sequential(
         self,
@@ -1338,13 +1110,9 @@ class UsageManager:
 
         def sort_key(item: Tuple[str, int]) -> Tuple[int, int, float, str]:
             cred, usage_count = item
-            priority = (
-                credential_priorities.get(cred, 999) if credential_priorities else 999
-            )
+            priority = credential_priorities.get(cred, 999) if credential_priorities else 999
             last_used = (
-                self._usage_data.get(cred, {}).get("last_used_ts", 0)
-                if self._usage_data
-                else 0
+                self._usage_data.get(cred, {}).get("last_used_ts", 0) if self._usage_data else 0
             )
             return (
                 priority,  # ASC: lower priority number = higher priority
@@ -1375,17 +1143,7 @@ class UsageManager:
 
         Converts sets to lists for JSON compatibility.
         """
-        result: Dict[str, Any] = {}
-        for provider, tier_data in self._cycle_exhausted.items():
-            result[provider] = {}
-            for tier_key, tracking_data in tier_data.items():
-                result[provider][tier_key] = {}
-                for tracking_key, cycle_data in tracking_data.items():
-                    result[provider][tier_key][tracking_key] = {
-                        "cycle_started_at": cycle_data.get("cycle_started_at"),
-                        "exhausted": list(cycle_data.get("exhausted", set())),
-                    }
-        return result
+        return serialize_cycle_state(self._cycle_exhausted)
 
     def _deserialize_cycle_state(self, data: Dict[str, Any]) -> None:
         """
@@ -1431,9 +1189,7 @@ class UsageManager:
 
         # Log restoration summary
         total_cycles = sum(
-            len(tracking)
-            for tier in self._cycle_exhausted.values()
-            for tracking in tier.values()
+            len(tracking) for tier in self._cycle_exhausted.values() for tracking in tier.values()
         )
         if total_cycles > 0:
             lib_logger.info(f"Restored {total_cycles} active fair cycle(s) from disk")
@@ -1456,14 +1212,15 @@ class UsageManager:
             try:
                 async with aiofiles.open(self.file_path, "r") as f:
                     content = await f.read()
-                    self._usage_data = json.loads(content) if content.strip() else {}
+                    persisted = json.loads(content) if content.strip() else {}
+                    if not isinstance(persisted, dict):
+                        raise ValueError("Usage file must contain a JSON object")
+                    self._usage_data = restore_usage(persisted, self._credentials)
             except FileNotFoundError:
                 # File deleted between exists check and open
                 self._usage_data = {}
             except json.JSONDecodeError as e:
-                lib_logger.warning(
-                    f"Corrupted usage file {self.file_path}: {e}. Starting fresh."
-                )
+                lib_logger.warning(f"Corrupted usage file {self.file_path}: {e}. Starting fresh.")
                 self._usage_data = {}
             except (OSError, PermissionError, IOError) as e:
                 lib_logger.warning(
@@ -1483,7 +1240,7 @@ class UsageManager:
 
         async with self._data_lock:
             # Add human-readable timestamp fields before saving
-            self._add_readable_timestamps(self._usage_data)
+            add_readable_timestamps(self._usage_data)
 
             # Persist fair cycle state (separate from credential data)
             if self._cycle_exhausted:
@@ -1492,8 +1249,16 @@ class UsageManager:
                 # Clean up empty cycle data
                 del self._usage_data["__fair_cycle__"]
 
-            # Hand off to resilient writer - handles retries and disk failures
-            self._state_writer.write(self._usage_data)
+            # Hand off to resilient writer - handles retries and disk failures.
+            # Runtime state keeps raw credential keys in memory so rotation
+            # behavior is unchanged for this process, but disk state must not
+            # persist provider secrets as JSON object keys.
+            self._state_writer.write(safe_usage_data_for_persistence(self._usage_data))
+
+    def _safe_usage_data_for_persistence(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        """Project usage data to a disk-safe shape without raw credential keys."""
+        safe_data = safe_usage_data_for_persistence(data)
+        return safe_data if isinstance(safe_data, dict) else {}
 
     async def _get_usage_data_snapshot(self) -> Dict[str, Any]:
         """
@@ -1526,13 +1291,15 @@ class UsageManager:
         await self._lazy_init()
         now = time.time()
         available = []
+        usage_data = self._usage_data
+        assert usage_data is not None
 
         async with self._data_lock:
             for key in credentials:
-                key_data = self._usage_data.get(key, {})
+                key_data = usage_data.get(key, {})
 
-                # Skip if key-level cooldown is active
-                if (key_data.get("key_cooldown_until") or 0) > now:
+                # Skip if key-level or GO-usage cooldown is active
+                if _active_key_block(key_data, now) > now:
                     continue
 
                 # Normalize model name for consistent cooldown lookup
@@ -1542,9 +1309,7 @@ class UsageManager:
                 normalized_model = self._normalize_model(key, model)
 
                 # Skip if model-specific cooldown is active
-                if (
-                    key_data.get("model_cooldowns", {}).get(normalized_model) or 0
-                ) > now:
+                if (key_data.get("model_cooldowns", {}).get(normalized_model) or 0) > now:
                     continue
 
                 available.append(key)
@@ -1580,17 +1345,20 @@ class UsageManager:
         total = len(credentials)
         on_cooldown = 0
         not_on_cooldown = []
+        usage_data = self._usage_data
+        assert usage_data is not None
 
         # First pass: check cooldowns
         async with self._data_lock:
             for key in credentials:
-                key_data = self._usage_data.get(key, {})
+                key_data = usage_data.get(key, {})
 
                 # Check if key-level or model-level cooldown is active
                 normalized_model = self._normalize_model(key, model)
-                if (key_data.get("key_cooldown_until") or 0) > now or (
-                    key_data.get("model_cooldowns", {}).get(normalized_model) or 0
-                ) > now:
+                if (
+                    _active_key_block(key_data, now) > now
+                    or (key_data.get("model_cooldowns", {}).get(normalized_model) or 0) > now
+                ):
                     on_cooldown += 1
                 else:
                     not_on_cooldown.append(key)
@@ -1605,9 +1373,7 @@ class UsageManager:
                     # Check each credential against its own tier's exhausted set
                     for key in not_on_cooldown:
                         key_priority = (
-                            credential_priorities.get(key, 999)
-                            if credential_priorities
-                            else 999
+                            credential_priorities.get(key, 999) if credential_priorities else 999
                         )
                         tier_key = self._get_tier_key(provider, key_priority)
                         tracking_key = self._get_tracking_key(key, model, provider)
@@ -1648,22 +1414,22 @@ class UsageManager:
         await self._lazy_init()
         now = time.time()
         soonest_end = None
+        usage_data = self._usage_data
+        assert usage_data is not None
 
         async with self._data_lock:
             for key in credentials:
-                key_data = self._usage_data.get(key, {})
+                key_data = usage_data.get(key, {})
                 normalized_model = self._normalize_model(key, model)
 
-                # Check key-level cooldown
-                key_cooldown = key_data.get("key_cooldown_until") or 0
+                # Check key-level + GO-usage cooldown
+                key_cooldown = _active_key_block(key_data, now)
                 if key_cooldown > now:
                     if soonest_end is None or key_cooldown < soonest_end:
                         soonest_end = key_cooldown
 
                 # Check model-level cooldown
-                model_cooldown = (
-                    key_data.get("model_cooldowns", {}).get(normalized_model) or 0
-                )
+                model_cooldown = key_data.get("model_cooldowns", {}).get(normalized_model) or 0
                 if model_cooldown > now:
                     if soonest_end is None or model_cooldown < soonest_end:
                         soonest_end = model_cooldown
@@ -1688,6 +1454,8 @@ class UsageManager:
         needs_saving = False
 
         for key, data in self._usage_data.items():
+            if key == "__fair_cycle__":
+                continue
             reset_config = self._get_usage_reset_config(key)
 
             if reset_config:
@@ -1700,14 +1468,10 @@ class UsageManager:
                     )
                 else:
                     # Credential-level window reset (legacy)
-                    needs_saving |= await self._check_window_reset(
-                        key, data, reset_config, now_ts
-                    )
+                    needs_saving |= await self._check_window_reset(key, data, reset_config, now_ts)
             elif self.daily_reset_time_utc:
                 # Legacy daily reset
-                needs_saving |= await self._check_daily_reset(
-                    key, data, now_utc, today_str, now_ts
-                )
+                needs_saving |= await self._check_daily_reset(key, data, now_utc, today_str, now_ts)
 
         if needs_saving:
             await self._save_usage()
@@ -1755,9 +1519,7 @@ class UsageManager:
                     continue  # Already handled this group
 
                 # Check if entire group should reset
-                if self._should_group_reset(
-                    key, group, models_data, window_seconds, now_ts
-                ):
+                if self._should_group_reset(key, group, models_data, window_seconds, now_ts):
                     # Archive and reset all models in group
                     grouped_models = self._get_grouped_models(key, group)
                     archived_count = 0
@@ -1806,9 +1568,9 @@ class UsageManager:
         quota_reset = model_data.get("quota_reset_ts")
         window_start = model_data.get("window_start_ts")
 
-        if quota_reset:
+        if isinstance(quota_reset, (int, float)) and quota_reset:
             return now_ts >= quota_reset
-        elif window_start:
+        if isinstance(window_start, (int, float)) and window_start:
             return now_ts >= window_start + window_seconds
         return False
 
@@ -1980,20 +1742,17 @@ class UsageManager:
         last_reset_dt = None
         if last_reset_str:
             try:
-                last_reset_dt = datetime.fromisoformat(last_reset_str).replace(
-                    tzinfo=timezone.utc
-                )
+                last_reset_dt = datetime.fromisoformat(last_reset_str).replace(tzinfo=timezone.utc)
             except ValueError:
                 pass
 
         # Determine the reset threshold for today
-        reset_threshold_today = datetime.combine(
-            now_utc.date(), self.daily_reset_time_utc
-        )
+        daily_reset_time = self.daily_reset_time_utc
+        if daily_reset_time is None:
+            return False
+        reset_threshold_today = datetime.combine(now_utc.date(), daily_reset_time)
 
-        if not (
-            last_reset_dt is None or last_reset_dt < reset_threshold_today <= now_utc
-        ):
+        if not (last_reset_dt is None or last_reset_dt < reset_threshold_today <= now_utc):
             return False
 
         lib_logger.debug(f"Performing daily reset for key {mask_credential(key)}")
@@ -2016,9 +1775,7 @@ class UsageManager:
 
         return True
 
-    def _archive_to_global(
-        self, data: Dict[str, Any], source_data: Dict[str, Any]
-    ) -> None:
+    def _archive_to_global(self, data: Dict[str, Any], source_data: Dict[str, Any]) -> None:
         """
         Archive usage stats from a source field (daily/window) to global.
 
@@ -2046,9 +1803,7 @@ class UsageManager:
             global_model_stats["completion_tokens"] += stats.get("completion_tokens", 0)
             global_model_stats["approx_cost"] += stats.get("approx_cost", 0.0)
 
-    def _preserve_unexpired_cooldowns(
-        self, key: str, data: Dict[str, Any], now_ts: float
-    ) -> None:
+    def _preserve_unexpired_cooldowns(self, key: str, data: Dict[str, Any], now_ts: float) -> None:
         """
         Preserve unexpired cooldowns during reset (important for long quota cooldowns).
 
@@ -2065,9 +1820,7 @@ class UsageManager:
                 if end_time > now_ts
             }
             if active_cooldowns:
-                max_remaining = max(
-                    end_time - now_ts for end_time in active_cooldowns.values()
-                )
+                max_remaining = max(end_time - now_ts for end_time in active_cooldowns.values())
                 hours_remaining = max_remaining / 3600
                 lib_logger.info(
                     f"Preserving {len(active_cooldowns)} active cooldown(s) "
@@ -2091,6 +1844,20 @@ class UsageManager:
         else:
             data["key_cooldown_until"] = None
 
+        # Preserve unexpired GO-usage cooldown separately (ok refresh may clear it)
+        go_cd = data.get("go_usage_cooldown_until")
+        if go_cd:
+            if go_cd <= now_ts:
+                data["go_usage_cooldown_until"] = None
+            else:
+                hours_remaining = (go_cd - now_ts) / 3600
+                lib_logger.info(
+                    f"Preserving GO-usage cooldown for {mask_credential(key)} "
+                    f"during reset ({hours_remaining:.1f}h remaining)"
+                )
+        else:
+            data["go_usage_cooldown_until"] = None
+
     def _initialize_key_states(self, keys: List[str]):
         """Initializes state tracking for all provided keys if not already present."""
         for key in keys:
@@ -2099,64 +1866,15 @@ class UsageManager:
                     "lock": asyncio.Lock(),
                     "condition": asyncio.Condition(),
                     "models_in_use": {},  # Dict[model_name, concurrent_count]
+                    "waiters": 0,
                 }
-
-    def _select_weighted_random(self, candidates: List[tuple], tolerance: float) -> str:
-        """
-        Selects a credential using weighted random selection based on usage counts.
-
-        Args:
-            candidates: List of (credential_id, usage_count) tuples
-            tolerance: Tolerance value for weight calculation
-
-        Returns:
-            Selected credential ID
-
-        Formula:
-            weight = (max_usage - credential_usage) + tolerance + 1
-
-        This formula ensures:
-            - Lower usage = higher weight = higher selection probability
-            - Tolerance adds variability: higher tolerance means more randomness
-            - The +1 ensures all credentials have at least some chance of selection
-        """
-        if not candidates:
-            raise ValueError("Cannot select from empty candidate list")
-
-        if len(candidates) == 1:
-            return candidates[0][0]
-
-        # Extract usage counts
-        usage_counts = [usage for _, usage in candidates]
-        max_usage = max(usage_counts)
-
-        # Calculate weights using the formula: (max - current) + tolerance + 1
-        weights = []
-        for credential, usage in candidates:
-            weight = (max_usage - usage) + tolerance + 1
-            weights.append(weight)
-
-        # Log weight distribution for debugging
-        if lib_logger.isEnabledFor(logging.DEBUG):
-            total_weight = sum(weights)
-            weight_info = ", ".join(
-                f"{mask_credential(cred)}: w={w:.1f} ({w / total_weight * 100:.1f}%)"
-                for (cred, _), w in zip(candidates, weights)
-            )
-            # lib_logger.debug(f"Weighted selection candidates: {weight_info}")
-
-        # Random selection with weights
-        selected_credential = random.choices(
-            [cred for cred, _ in candidates], weights=weights, k=1
-        )[0]
-
-        return selected_credential
 
     async def acquire_key(
         self,
         available_keys: List[str],
         model: str,
         deadline: float,
+        acquire_deadline: Optional[float] = None,
         max_concurrent: int = 1,
         credential_priorities: Optional[Dict[str, int]] = None,
         credential_tier_names: Optional[Dict[str, str]] = None,
@@ -2175,7 +1893,8 @@ class UsageManager:
         Args:
             available_keys: List of credential identifiers to choose from
             model: Model name being requested
-            deadline: Timestamp after which to stop trying
+            deadline: Timestamp after which to stop trying (global timeout)
+            acquire_deadline: Timestamp after which acquisition timeout occurs (separate budget)
             max_concurrent: Maximum concurrent requests allowed per credential
             credential_priorities: Optional dict mapping credentials to priority levels (1=highest)
             credential_tier_names: Optional dict mapping credentials to tier names (for logging)
@@ -2190,6 +1909,8 @@ class UsageManager:
         await self._lazy_init()
         await self._reset_daily_stats_if_needed()
         self._initialize_key_states(available_keys)
+        usage_data = self._usage_data
+        assert usage_data is not None
 
         # Normalize model name for consistent cooldown lookup
         # (cooldowns are stored under normalized names by record_failure)
@@ -2200,24 +1921,54 @@ class UsageManager:
         normalized_model = (
             self._normalize_model(available_keys[0], model) if available_keys else model
         )
+        provider = provider_from_model(model)
 
-        # This loop continues as long as the global deadline has not been met.
-        while time.time() < deadline:
+        provider_credentials = list(dict.fromkeys(all_provider_credentials or available_keys))
+        pool_capacity = provider_pool_capacity(provider, len(provider_credentials), max_concurrent)
+
+        # Use acquire_deadline for the acquisition loop if provided, otherwise use deadline
+        acquisition_deadline = acquire_deadline if acquire_deadline is not None else deadline
+        failure_category: Literal["proxy_busy", "proxy_all_credentials_exhausted"] = (
+            "proxy_busy" if available_keys else "proxy_all_credentials_exhausted"
+        )
+        recorded_soonest_end: Optional[float] = None
+
+        # This loop continues as long as the acquisition deadline has not been met.
+        while time.time() < acquisition_deadline:
             now = time.time()
+
+            await enforce_admission_limits(
+                provider=provider,
+                model=model,
+                available_keys=available_keys,
+                usage_data=usage_data,
+                key_states=self.key_states,
+                data_lock=self._data_lock,
+                tracker=self._provider_pool,
+                normalized_model=normalized_model,
+                now=now,
+                max_concurrent=max_concurrent,
+                credential_priorities=credential_priorities,
+                rotation_mode=self._get_rotation_mode(provider),
+                priority_multiplier=self._get_priority_multiplier,
+                active_key_block=_active_key_block,
+                pool_capacity=pool_capacity,
+            )
 
             # Group credentials by priority level (if priorities provided)
             if credential_priorities:
                 # Group keys by priority level
-                priority_groups = {}
+                priority_groups: Dict[int, List[Tuple[str, int]]] = {}
                 async with self._data_lock:
                     for key in available_keys:
-                        key_data = self._usage_data.get(key, {})
+                        key_data = usage_data.get(key, {})
 
                         # Skip keys on cooldown (use normalized model for lookup)
-                        if (key_data.get("key_cooldown_until") or 0) > now or (
-                            key_data.get("model_cooldowns", {}).get(normalized_model)
-                            or 0
-                        ) > now:
+                        if (
+                            _active_key_block(key_data, now) > now
+                            or (key_data.get("model_cooldowns", {}).get(normalized_model) or 0)
+                            > now
+                        ):
                             continue
 
                         # Get priority for this key (default to 999 if not specified)
@@ -2239,13 +1990,10 @@ class UsageManager:
                     keys_in_priority = priority_groups[priority_level]
 
                     # Determine selection method based on provider's rotation mode
-                    provider = model.split("/")[0] if "/" in model else ""
                     rotation_mode = self._get_rotation_mode(provider)
 
                     # Fair cycle filtering
-                    if provider and self._is_fair_cycle_enabled(
-                        provider, rotation_mode
-                    ):
+                    if provider and self._is_fair_cycle_enabled(provider, rotation_mode):
                         tier_key = self._get_tier_key(provider, priority_level)
                         tracking_key = self._get_tracking_key(
                             keys_in_priority[0][0] if keys_in_priority else "",
@@ -2267,9 +2015,7 @@ class UsageManager:
                             tier_key,
                             tracking_key,
                             all_tier_creds,
-                            available_not_on_cooldown=[
-                                key for key, _ in keys_in_priority
-                            ],
+                            available_not_on_cooldown=[key for key, _ in keys_in_priority],
                         ):
                             self._reset_cycle(provider, tier_key, tracking_key)
 
@@ -2290,7 +2036,8 @@ class UsageManager:
                     effective_max_concurrent = max_concurrent * multiplier
 
                     # Within each priority group, use existing tier1/tier2 logic
-                    tier1_keys, tier2_keys = [], []
+                    tier1_keys: List[Tuple[str, int]] = []
+                    tier2_keys: List[Tuple[str, int]] = []
                     for key, usage_count in keys_in_priority:
                         key_state = self.key_states[key]
 
@@ -2298,10 +2045,7 @@ class UsageManager:
                         if not key_state["models_in_use"]:
                             tier1_keys.append((key, usage_count))
                         # Tier 2: Keys that can accept more concurrent requests
-                        elif (
-                            key_state["models_in_use"].get(model, 0)
-                            < effective_max_concurrent
-                        ):
+                        elif active_requests(key_state, model) < effective_max_concurrent:
                             tier2_keys.append((key, usage_count))
 
                     if rotation_mode == "sequential":
@@ -2309,30 +2053,22 @@ class UsageManager:
                         # Keep all candidates in sorted order (no filtering to single key)
                         selection_method = "sequential"
                         if tier1_keys:
-                            tier1_keys = self._sort_sequential(
-                                tier1_keys, credential_priorities
-                            )
+                            tier1_keys = self._sort_sequential(tier1_keys, credential_priorities)
                         if tier2_keys:
-                            tier2_keys = self._sort_sequential(
-                                tier2_keys, credential_priorities
-                            )
+                            tier2_keys = self._sort_sequential(tier2_keys, credential_priorities)
                     elif self.rotation_tolerance > 0:
                         # Balanced mode with weighted randomness
                         selection_method = "weighted-random"
                         if tier1_keys:
-                            selected_key = self._select_weighted_random(
+                            selected_key = select_weighted_random(
                                 tier1_keys, self.rotation_tolerance
                             )
-                            tier1_keys = [
-                                (k, u) for k, u in tier1_keys if k == selected_key
-                            ]
+                            tier1_keys = [(k, u) for k, u in tier1_keys if k == selected_key]
                         if tier2_keys:
-                            selected_key = self._select_weighted_random(
+                            selected_key = select_weighted_random(
                                 tier2_keys, self.rotation_tolerance
                             )
-                            tier2_keys = [
-                                (k, u) for k, u in tier2_keys if k == selected_key
-                            ]
+                            tier2_keys = [(k, u) for k, u in tier2_keys if k == selected_key]
                     else:
                         # Deterministic: sort by usage within each tier
                         selection_method = "least-used"
@@ -2344,6 +2080,9 @@ class UsageManager:
                         state = self.key_states[key]
                         async with state["lock"]:
                             if not state["models_in_use"]:
+                                await reserve_ollama_cloud_slot(
+                                    self._provider_pool, provider, model, pool_capacity
+                                )
                                 state["models_in_use"][model] = 1
                                 tier_name = (
                                     credential_tier_names.get(key, "unknown")
@@ -2362,7 +2101,10 @@ class UsageManager:
                         state = self.key_states[key]
                         async with state["lock"]:
                             current_count = state["models_in_use"].get(model, 0)
-                            if current_count < effective_max_concurrent:
+                            if active_requests(state, model) < effective_max_concurrent:
+                                await reserve_ollama_cloud_slot(
+                                    self._provider_pool, provider, model, pool_capacity
+                                )
                                 state["models_in_use"][model] = current_count + 1
                                 tier_name = (
                                     credential_tier_names.get(key, "unknown")
@@ -2372,7 +2114,7 @@ class UsageManager:
                                 quota_display = self._get_quota_display(key, model)
                                 lib_logger.info(
                                     f"Acquired key {mask_credential(key)} for model {model} "
-                                    f"(tier: {tier_name}, priority: {priority_level}, selection: {selection_method}, concurrent: {state['models_in_use'][model]}/{effective_max_concurrent}, {quota_display})"
+                                    f"(tier: {tier_name}, priority: {priority_level}, selection: {selection_method}, concurrent: {active_requests(state, model)}/{effective_max_concurrent}, {quota_display})"
                                 )
                                 return key
 
@@ -2383,10 +2125,9 @@ class UsageManager:
                     all_potential_keys.extend(keys_list)
 
                 if not all_potential_keys:
+                    failure_category = "proxy_all_credentials_exhausted"
                     # All credentials are on cooldown - check if waiting makes sense
-                    soonest_end = await self.get_soonest_cooldown_end(
-                        available_keys, model
-                    )
+                    soonest_end = await self.get_soonest_cooldown_end(available_keys, model)
 
                     if soonest_end is None:
                         # No cooldowns active but no keys available (shouldn't happen)
@@ -2396,15 +2137,16 @@ class UsageManager:
                         await asyncio.sleep(1)
                         continue
 
-                    remaining_budget = deadline - time.time()
+                    remaining_budget = remaining_budget_seconds(acquisition_deadline)
                     wait_needed = soonest_end - time.time()
 
-                    if wait_needed > remaining_budget:
+                    if remaining_budget <= 0 or wait_needed > remaining_budget:
                         # Fail fast - no credential will be available in time
                         lib_logger.warning(
                             f"All credentials on cooldown. Soonest available in {wait_needed:.1f}s, "
                             f"but only {remaining_budget:.1f}s budget remaining. Failing fast."
                         )
+                        recorded_soonest_end = soonest_end
                         break  # Exit loop, will raise NoAvailableKeysError
 
                     # Wait for the credential to become available
@@ -2415,10 +2157,15 @@ class UsageManager:
                     continue
 
                 # Wait for the highest priority key with lowest usage
+                failure_category = "proxy_busy"
                 best_priority = min(priority_groups.keys())
                 best_priority_keys = priority_groups[best_priority]
                 best_wait_key = min(best_priority_keys, key=lambda x: x[1])[0]
                 wait_condition = self.key_states[best_wait_key]["condition"]
+                wait_rotation_mode = self._get_rotation_mode(provider)
+                wait_capacity = max_concurrent * self._get_priority_multiplier(
+                    provider, best_priority, wait_rotation_mode
+                )
 
                 lib_logger.info(
                     f"All Priority-{best_priority} keys are busy. Waiting for highest priority credential to become available..."
@@ -2428,7 +2175,6 @@ class UsageManager:
                 # Original logic when no priorities specified
 
                 # Determine selection method based on provider's rotation mode
-                provider = model.split("/")[0] if "/" in model else ""
                 rotation_mode = self._get_rotation_mode(provider)
 
                 # Calculate effective concurrency for default priority (999)
@@ -2439,18 +2185,21 @@ class UsageManager:
                 )
                 effective_max_concurrent = max_concurrent * multiplier
 
-                tier1_keys, tier2_keys = [], []
+                tier1_keys = []
+                tier2_keys = []
+                saturated_keys = []
 
                 # First, filter the list of available keys to exclude any on cooldown.
                 async with self._data_lock:
                     for key in available_keys:
-                        key_data = self._usage_data.get(key, {})
+                        key_data = usage_data.get(key, {})
 
                         # Skip keys on cooldown (use normalized model for lookup)
-                        if (key_data.get("key_cooldown_until") or 0) > now or (
-                            key_data.get("model_cooldowns", {}).get(normalized_model)
-                            or 0
-                        ) > now:
+                        if (
+                            _active_key_block(key_data, now) > now
+                            or (key_data.get("model_cooldowns", {}).get(normalized_model) or 0)
+                            > now
+                        ):
                             continue
 
                         # Prioritize keys based on their current usage to ensure load balancing.
@@ -2462,11 +2211,11 @@ class UsageManager:
                         if not key_state["models_in_use"]:
                             tier1_keys.append((key, usage_count))
                         # Tier 2: Keys that can accept more concurrent requests for this model.
-                        elif (
-                            key_state["models_in_use"].get(model, 0)
-                            < effective_max_concurrent
-                        ):
+                        elif active_requests(key_state, model) < effective_max_concurrent:
                             tier2_keys.append((key, usage_count))
+                        else:
+                            # At capacity, but a release can make this key available.
+                            saturated_keys.append((key, usage_count))
 
                 # Fair cycle filtering (non-priority case)
                 if provider and self._is_fair_cycle_enabled(provider, rotation_mode):
@@ -2491,9 +2240,7 @@ class UsageManager:
                         tier_key,
                         tracking_key,
                         all_tier_creds,
-                        available_not_on_cooldown=[
-                            key for key, _ in (tier1_keys + tier2_keys)
-                        ],
+                        available_not_on_cooldown=[key for key, _ in (tier1_keys + tier2_keys)],
                     ):
                         self._reset_cycle(provider, tier_key, tracking_key)
 
@@ -2518,30 +2265,18 @@ class UsageManager:
                     # Keep all candidates in sorted order (no filtering to single key)
                     selection_method = "sequential"
                     if tier1_keys:
-                        tier1_keys = self._sort_sequential(
-                            tier1_keys, credential_priorities
-                        )
+                        tier1_keys = self._sort_sequential(tier1_keys, credential_priorities)
                     if tier2_keys:
-                        tier2_keys = self._sort_sequential(
-                            tier2_keys, credential_priorities
-                        )
+                        tier2_keys = self._sort_sequential(tier2_keys, credential_priorities)
                 elif self.rotation_tolerance > 0:
                     # Balanced mode with weighted randomness
                     selection_method = "weighted-random"
                     if tier1_keys:
-                        selected_key = self._select_weighted_random(
-                            tier1_keys, self.rotation_tolerance
-                        )
-                        tier1_keys = [
-                            (k, u) for k, u in tier1_keys if k == selected_key
-                        ]
+                        selected_key = select_weighted_random(tier1_keys, self.rotation_tolerance)
+                        tier1_keys = [(k, u) for k, u in tier1_keys if k == selected_key]
                     if tier2_keys:
-                        selected_key = self._select_weighted_random(
-                            tier2_keys, self.rotation_tolerance
-                        )
-                        tier2_keys = [
-                            (k, u) for k, u in tier2_keys if k == selected_key
-                        ]
+                        selected_key = select_weighted_random(tier2_keys, self.rotation_tolerance)
+                        tier2_keys = [(k, u) for k, u in tier2_keys if k == selected_key]
                 else:
                     # Deterministic: sort by usage within each tier
                     selection_method = "least-used"
@@ -2553,13 +2288,16 @@ class UsageManager:
                     state = self.key_states[key]
                     async with state["lock"]:
                         if not state["models_in_use"]:
-                            state["models_in_use"][model] = 1
-                            tier_name = (
-                                credential_tier_names.get(key)
-                                if credential_tier_names
-                                else None
+                            await reserve_ollama_cloud_slot(
+                                self._provider_pool, provider, model, pool_capacity
                             )
-                            tier_info = f"tier: {tier_name}, " if tier_name else ""
+                            state["models_in_use"][model] = 1
+                            optional_tier_name = (
+                                credential_tier_names.get(key) if credential_tier_names else None
+                            )
+                            tier_info = (
+                                f"tier: {optional_tier_name}, " if optional_tier_name else ""
+                            )
                             quota_display = self._get_quota_display(key, model)
                             lib_logger.info(
                                 f"Acquired key {mask_credential(key)} for model {model} "
@@ -2572,32 +2310,33 @@ class UsageManager:
                     state = self.key_states[key]
                     async with state["lock"]:
                         current_count = state["models_in_use"].get(model, 0)
-                        if current_count < effective_max_concurrent:
-                            state["models_in_use"][model] = current_count + 1
-                            tier_name = (
-                                credential_tier_names.get(key)
-                                if credential_tier_names
-                                else None
+                        if active_requests(state, model) < effective_max_concurrent:
+                            await reserve_ollama_cloud_slot(
+                                self._provider_pool, provider, model, pool_capacity
                             )
-                            tier_info = f"tier: {tier_name}, " if tier_name else ""
+                            state["models_in_use"][model] = current_count + 1
+                            optional_tier_name = (
+                                credential_tier_names.get(key) if credential_tier_names else None
+                            )
+                            tier_info = (
+                                f"tier: {optional_tier_name}, " if optional_tier_name else ""
+                            )
                             quota_display = self._get_quota_display(key, model)
                             lib_logger.info(
                                 f"Acquired key {mask_credential(key)} for model {model} "
-                                f"({tier_info}selection: {selection_method}, concurrent: {state['models_in_use'][model]}/{effective_max_concurrent}, {quota_display})"
+                                f"({tier_info}selection: {selection_method}, concurrent: {active_requests(state, model)}/{effective_max_concurrent}, {quota_display})"
                             )
                             return key
 
                 # If all eligible keys are locked, wait for a key to be released.
-                lib_logger.info(
-                    "All eligible keys are currently locked for this model. Waiting..."
-                )
+                lib_logger.info("All eligible keys are currently locked for this model. Waiting...")
 
-                all_potential_keys = tier1_keys + tier2_keys
+                # Saturated keys are wait candidates only, never acquisition candidates.
+                all_potential_keys = tier1_keys + tier2_keys + saturated_keys
                 if not all_potential_keys:
+                    failure_category = "proxy_all_credentials_exhausted"
                     # All credentials are on cooldown - check if waiting makes sense
-                    soonest_end = await self.get_soonest_cooldown_end(
-                        available_keys, model
-                    )
+                    soonest_end = await self.get_soonest_cooldown_end(available_keys, model)
 
                     if soonest_end is None:
                         # No cooldowns active but no keys available (shouldn't happen)
@@ -2607,15 +2346,16 @@ class UsageManager:
                         await asyncio.sleep(1)
                         continue
 
-                    remaining_budget = deadline - time.time()
+                    remaining_budget = remaining_budget_seconds(acquisition_deadline)
                     wait_needed = soonest_end - time.time()
 
-                    if wait_needed > remaining_budget:
+                    if remaining_budget <= 0 or wait_needed > remaining_budget:
                         # Fail fast - no credential will be available in time
                         lib_logger.warning(
                             f"All credentials on cooldown. Soonest available in {wait_needed:.1f}s, "
                             f"but only {remaining_budget:.1f}s budget remaining. Failing fast."
                         )
+                        recorded_soonest_end = soonest_end
                         break  # Exit loop, will raise NoAvailableKeysError
 
                     # Wait for the credential to become available
@@ -2626,40 +2366,102 @@ class UsageManager:
                     continue
 
                 # Wait on the condition of the key with the lowest current usage.
+                failure_category = "proxy_busy"
                 best_wait_key = min(all_potential_keys, key=lambda x: x[1])[0]
                 wait_condition = self.key_states[best_wait_key]["condition"]
+                wait_capacity = effective_max_concurrent
 
+            wait_state = self.key_states[best_wait_key]
+            wait_state["waiters"] = wait_state.get("waiters", 0) + 1
+            lib_logger.info(
+                "Credential admission state",
+                extra={
+                    "active": active_requests(wait_state, model),
+                    "waiting": wait_state["waiters"],
+                    "capacity": wait_capacity,
+                },
+            )
             try:
-                async with wait_condition:
-                    remaining_budget = deadline - time.time()
-                    if remaining_budget <= 0:
-                        break  # Exit if the budget has already been exceeded.
-                    # Wait for a notification, but no longer than the remaining budget or 1 second.
-                    await asyncio.wait_for(
-                        wait_condition.wait(), timeout=min(1, remaining_budget)
-                    )
-                lib_logger.info("Notified that a key was released. Re-evaluating...")
-            except asyncio.TimeoutError:
-                # This is not an error, just a timeout for the wait. The main loop will re-evaluate.
-                lib_logger.info("Wait timed out. Re-evaluating for any available key.")
+                try:
+                    async with wait_condition:
+                        remaining_budget = remaining_budget_seconds(acquisition_deadline)
+                        if remaining_budget <= 0:
+                            break  # Exit if the budget has already been exceeded.
+                        # Wait for a notification, but no longer than the remaining budget or 1 second.
+                        await asyncio.wait_for(
+                            wait_condition.wait(), timeout=min(1, remaining_budget)
+                        )
+                    lib_logger.info("Notified that a key was released. Re-evaluating...")
+                except asyncio.TimeoutError:
+                    # This is not an error, just a timeout for the wait. The main loop will re-evaluate.
+                    lib_logger.info("Wait timed out. Re-evaluating for any available key.")
+            finally:
+                wait_state["waiters"] -= 1
 
-        # If the loop exits, it means the deadline was exceeded.
+        key_state_diagnostics = []
+        snapshot_keys = all_provider_credentials or available_keys
+        for snapshot_key in snapshot_keys:
+            snapshot_state = self.key_states.get(snapshot_key)
+            if not snapshot_state:
+                continue
+            current_in_use = snapshot_state["models_in_use"].get(model, 0)
+            cooldown_until = snapshot_state.get("cooldown_until", 0)
+            key_state_diagnostics.append(
+                {
+                    "credential": mask_credential(snapshot_key),
+                    "current_in_use_for_model": current_in_use,
+                    "has_any_in_use": bool(snapshot_state["models_in_use"]),
+                    "models_in_use": dict(snapshot_state["models_in_use"]),
+                    "on_cooldown": cooldown_until > time.time(),
+                    "cooldown_until": cooldown_until,
+                }
+            )
+
+        diagnostics = {
+            "model": model,
+            "configured_max_concurrent": max_concurrent,
+            "available_key_count": len(available_keys),
+            "all_provider_key_count": len(all_provider_credentials or available_keys),
+            "acquisition_deadline_exceeded": True,
+            "key_states": key_state_diagnostics,
+        }
+
         raise NoAvailableKeysError(
-            f"Could not acquire a key for model {model} within the global time budget."
+            f"Could not acquire a key for model {model} within the acquisition time budget.",
+            code="acquisition_timeout_exhausted",
+            diagnostics=diagnostics,
+            category=failure_category,
+            soonest_end=recorded_soonest_end,
         )
 
-    async def release_key(self, key: str, model: str):
-        """Releases a key's lock for a specific model and notifies waiting tasks."""
+    async def release_key(self, key: str, model: str) -> None:
+        """Release a permit completely before propagating caller cancellation."""
+        release_task = asyncio.create_task(self._release_key_once(key, model))
+        pending_cancellation: asyncio.CancelledError | None = None
+
+        while not release_task.done():
+            try:
+                await asyncio.shield(release_task)
+            except asyncio.CancelledError as exc:
+                pending_cancellation = exc
+
+        release_task.result()
+        if pending_cancellation is not None:
+            raise pending_cancellation
+
+    async def _release_key_once(self, key: str, model: str) -> None:
         if key not in self.key_states:
             return
 
         state = self.key_states[key]
+        released = False
         async with state["lock"]:
             if model in state["models_in_use"]:
                 state["models_in_use"][model] -= 1
                 remaining = state["models_in_use"][model]
                 if remaining <= 0:
                     del state["models_in_use"][model]  # Clean up when count reaches 0
+                released = True
                 lib_logger.info(
                     f"Released credential {mask_credential(key)} from model {model} "
                     f"(remaining concurrent: {max(0, remaining)})"
@@ -2668,6 +2470,10 @@ class UsageManager:
                 lib_logger.warning(
                     f"Attempted to release credential {mask_credential(key)} for model {model}, but it was not in use."
                 )
+
+        provider = provider_from_model(model)
+        if released and provider == OLLAMA_CLOUD_PROVIDER:
+            await self._provider_pool.release(provider)
 
         # Notify all tasks waiting on this key's condition
         async with state["condition"]:
@@ -2688,6 +2494,8 @@ class UsageManager:
         - credential: Legacy mode with key_data["daily"]["models"]
         """
         await self._lazy_init()
+        usage_data = self._usage_data
+        assert usage_data is not None
 
         # Normalize model name to public-facing name for consistent tracking
         model = self._normalize_model(key, model)
@@ -2697,13 +2505,11 @@ class UsageManager:
             today_utc_str = datetime.now(timezone.utc).date().isoformat()
 
             reset_config = self._get_usage_reset_config(key)
-            reset_mode = (
-                reset_config.get("mode", "credential") if reset_config else "credential"
-            )
+            reset_mode = reset_config.get("mode", "credential") if reset_config else "credential"
 
             if reset_mode == "per_model":
                 # New per-model structure
-                key_data = self._usage_data.setdefault(
+                key_data = usage_data.setdefault(
                     key,
                     {
                         "models": {},
@@ -2738,9 +2544,7 @@ class UsageManager:
                     model_data["window_start_ts"] = now_ts
 
                     # Set expected quota reset time from provider config
-                    window_seconds = (
-                        reset_config.get("window_seconds", 0) if reset_config else 0
-                    )
+                    window_seconds = reset_config.get("window_seconds", 0) if reset_config else 0
                     if window_seconds > 0:
                         model_data["quota_reset_ts"] = now_ts + window_seconds
 
@@ -2783,21 +2587,15 @@ class UsageManager:
                             max_req = model_data.get("quota_max_requests")
                             if max_req:
                                 other_model_data["quota_max_requests"] = max_req
-                                other_model_data["quota_display"] = (
-                                    f"{new_request_count}/{max_req}"
-                                )
+                                other_model_data["quota_display"] = f"{new_request_count}/{max_req}"
 
                 # Update quota_display if max_requests is set (Antigravity-specific)
                 max_req = model_data.get("quota_max_requests")
                 if max_req:
-                    model_data["quota_display"] = (
-                        f"{model_data['request_count']}/{max_req}"
-                    )
+                    model_data["quota_display"] = f"{model_data['request_count']}/{max_req}"
 
                 # Check custom cap
-                if self._check_and_apply_custom_cap(
-                    key, model, model_data["request_count"]
-                ):
+                if self._check_and_apply_custom_cap(key, model, model_data["request_count"]):
                     # Custom cap exceeded, cooldown applied
                     # Continue to record tokens/cost but credential will be skipped next time
                     pass
@@ -2806,7 +2604,7 @@ class UsageManager:
 
             else:
                 # Legacy credential-level structure
-                key_data = self._usage_data.setdefault(
+                key_data = usage_data.setdefault(
                     key,
                     {
                         "daily": {"date": today_utc_str, "models": {}},
@@ -2868,9 +2666,7 @@ class UsageManager:
                         usage_data_ref.get("prompt_tokens_cached", 0) + cached_tokens
                     )
 
-                usage_data_ref["completion_tokens"] += getattr(
-                    usage, "completion_tokens", 0
-                )
+                usage_data_ref["completion_tokens"] += getattr(usage, "completion_tokens", 0)
                 lib_logger.info(
                     f"Recorded usage from response object for key {mask_credential(key)}"
                 )
@@ -2888,23 +2684,19 @@ class UsageManager:
                         if isinstance(completion_response, litellm.EmbeddingResponse):
                             model_info = litellm.get_model_info(model)
                             input_cost = model_info.get("input_cost_per_token")
-                            if input_cost:
-                                cost = (
-                                    completion_response.usage.prompt_tokens * input_cost
-                                )
+                            if input_cost is not None:
+                                cost = completion_response.usage.prompt_tokens * input_cost
                             else:
                                 cost = None
                         else:
-                            cost = litellm.completion_cost(
-                                completion_response=completion_response, model=model
-                            )
+                            # Missing Chutes prices stay unknown instead of using
+                            # LiteLLM's synthesized zero-rate fallback.
+                            cost = completion_cost_or_unknown(completion_response, model)
 
                         if cost is not None:
                             usage_data_ref["approx_cost"] += cost
                 except Exception as e:
-                    lib_logger.warning(
-                        f"Could not calculate cost for model {model}: {e}"
-                    )
+                    lib_logger.warning(f"Could not calculate cost for model {model}: {e}")
             elif isinstance(completion_response, asyncio.Future) or hasattr(
                 completion_response, "__aiter__"
             ):
@@ -2941,6 +2733,8 @@ class UsageManager:
                 Set to False for provider-level errors that shouldn't count against the key.
         """
         await self._lazy_init()
+        usage_data = self._usage_data
+        assert usage_data is not None
 
         # Normalize model name to public-facing name for consistent tracking
         model = self._normalize_model(key, model)
@@ -2950,13 +2744,11 @@ class UsageManager:
             today_utc_str = datetime.now(timezone.utc).date().isoformat()
 
             reset_config = self._get_usage_reset_config(key)
-            reset_mode = (
-                reset_config.get("mode", "credential") if reset_config else "credential"
-            )
+            reset_mode = reset_config.get("mode", "credential") if reset_config else "credential"
 
             # Initialize key data with appropriate structure
             if reset_mode == "per_model":
-                key_data = self._usage_data.setdefault(
+                key_data = usage_data.setdefault(
                     key,
                     {
                         "models": {},
@@ -2966,7 +2758,7 @@ class UsageManager:
                     },
                 )
             else:
-                key_data = self._usage_data.setdefault(
+                key_data = usage_data.setdefault(
                     key,
                     {
                         "daily": {"date": today_utc_str, "models": {}},
@@ -2993,16 +2785,13 @@ class UsageManager:
             # Used to determine if this is a fresh exhaustion vs re-processing
             existing_cooldown_before = model_cooldowns.get(model)
             was_already_on_cooldown = (
-                existing_cooldown_before is not None
-                and existing_cooldown_before > now_ts
+                existing_cooldown_before is not None and existing_cooldown_before > now_ts
             )
 
             if classified_error.error_type == "quota_exceeded":
                 # Quota exhausted - use authoritative reset timestamp if available
                 quota_reset_ts = classified_error.quota_reset_timestamp
-                cooldown_seconds = (
-                    classified_error.retry_after or COOLDOWN_RATE_LIMIT_DEFAULT
-                )
+                cooldown_seconds = classified_error.retry_after or COOLDOWN_RATE_LIMIT_DEFAULT
 
                 if quota_reset_ts and reset_mode == "per_model":
                     # Set quota_reset_ts on model - this becomes authoritative stats reset time
@@ -3062,23 +2851,17 @@ class UsageManager:
                             max_req = model_data.get("quota_max_requests")
                             if max_req:
                                 group_model_data["quota_max_requests"] = max_req
-                                group_model_data["quota_display"] = (
-                                    f"{new_request_count}/{max_req}"
-                                )
+                                group_model_data["quota_display"] = f"{new_request_count}/{max_req}"
                             # Also set transient cooldown for selection logic
                             model_cooldowns[grouped_model] = quota_reset_ts
 
-                        reset_dt = datetime.fromtimestamp(
-                            quota_reset_ts, tz=timezone.utc
-                        )
+                        reset_dt = datetime.fromtimestamp(quota_reset_ts, tz=timezone.utc)
                         lib_logger.info(
                             f"Quota exhausted for group '{group}' ({len(grouped_models)} models) "
                             f"on {mask_credential(key)}. Resets at {reset_dt.isoformat()}"
                         )
                     else:
-                        reset_dt = datetime.fromtimestamp(
-                            quota_reset_ts, tz=timezone.utc
-                        )
+                        reset_dt = datetime.fromtimestamp(quota_reset_ts, tz=timezone.utc)
                         hours = (quota_reset_ts - now_ts) / 3600
                         lib_logger.info(
                             f"Quota exhausted for model {model} on {mask_credential(key)}. "
@@ -3101,9 +2884,7 @@ class UsageManager:
                 # This prevents re-marking after cycle reset
                 if not was_already_on_cooldown:
                     effective_cooldown = (
-                        (quota_reset_ts - now_ts)
-                        if quota_reset_ts
-                        else (cooldown_seconds or 0)
+                        (quota_reset_ts - now_ts) if quota_reset_ts else (cooldown_seconds or 0)
                     )
                     provider = self._get_provider_from_credential(key)
                     if provider:
@@ -3113,18 +2894,14 @@ class UsageManager:
                             if self._is_fair_cycle_enabled(provider, rotation_mode):
                                 priority = self._get_credential_priority(key, provider)
                                 tier_key = self._get_tier_key(provider, priority)
-                                tracking_key = self._get_tracking_key(
-                                    key, model, provider
-                                )
+                                tracking_key = self._get_tracking_key(key, model, provider)
                                 self._mark_credential_exhausted(
                                     key, provider, tier_key, tracking_key
                                 )
 
             elif classified_error.error_type == "rate_limit":
                 # Transient rate limit - just set short cooldown (does NOT set quota_reset_ts)
-                cooldown_seconds = (
-                    classified_error.retry_after or COOLDOWN_RATE_LIMIT_DEFAULT
-                )
+                cooldown_seconds = classified_error.retry_after or COOLDOWN_RATE_LIMIT_DEFAULT
                 model_cooldowns[model] = now_ts + cooldown_seconds
                 lib_logger.info(
                     f"Rate limit on {mask_credential(key)} for model {model}. "
@@ -3143,17 +2920,13 @@ class UsageManager:
             # If we should increment failures, calculate escalating backoff
             if should_increment:
                 failures_data = key_data.setdefault("failures", {})
-                model_failures = failures_data.setdefault(
-                    model, {"consecutive_failures": 0}
-                )
+                model_failures = failures_data.setdefault(model, {"consecutive_failures": 0})
                 model_failures["consecutive_failures"] += 1
                 count = model_failures["consecutive_failures"]
 
                 # If cooldown wasn't set by specific error type, use escalating backoff
                 if cooldown_seconds is None:
-                    cooldown_seconds = COOLDOWN_BACKOFF_TIERS.get(
-                        count, COOLDOWN_BACKOFF_MAX
-                    )
+                    cooldown_seconds = COOLDOWN_BACKOFF_TIERS.get(count, COOLDOWN_BACKOFF_MAX)
                     model_cooldowns[model] = now_ts + cooldown_seconds
                     lib_logger.warning(
                         f"Failure #{count} for key {mask_credential(key)} with model {model}. "
@@ -3233,6 +3006,65 @@ class UsageManager:
 
         await self._save_usage()
 
+    async def update_go_quota(
+        self,
+        credential: str,
+        snapshot: Dict[str, Any],
+        *,
+        now_ts: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Apply a normalized GO usage snapshot. Never writes count-typed fields.
+
+        Stores go_usage_snapshot and go_usage_cooldown_until only. Leaves
+        request_count, quota_max_requests, quota_reset_ts, and key_cooldown_until
+        untouched. Scrape failures must not call this method.
+        """
+        from .go_usage.gate import evaluate_go_usage
+
+        await self._lazy_init()
+        clock = time.time() if now_ts is None else now_ts
+        decision = evaluate_go_usage(
+            snapshot,
+            now=datetime.fromtimestamp(clock, tz=timezone.utc),
+        )
+        usage_data = self._usage_data
+        assert usage_data is not None
+        async with self._data_lock:
+            key_data = usage_data.setdefault(credential, {})
+            # Never persist raw key material; snapshot is status/percent/resetsAt only.
+            stored = {
+                "fetched_at": clock,
+                "usage": snapshot.get("usage"),
+            }
+            key_data["go_usage_snapshot"] = stored
+            if decision["action"] == "arm":
+                key_data["go_usage_cooldown_until"] = decision["cooldown_until"]
+            elif decision["action"] == "clear":
+                key_data["go_usage_cooldown_until"] = None
+            # retain: leave existing go_usage_cooldown_until
+        await self._save_usage()
+        return {
+            "action": decision["action"],
+            "reason": decision["reason"],
+            "go_usage_cooldown_until": (usage_data[credential].get("go_usage_cooldown_until")),
+        }
+
+    async def go_usage_eligibility(
+        self,
+        credentials: List[str],
+        *,
+        now_ts: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Family-wide GO eligibility for unique credential values."""
+        from .go_usage.eligibility import summarize_go_eligibility
+
+        await self._lazy_init()
+        clock = time.time() if now_ts is None else now_ts
+        usage_data = self._usage_data
+        assert usage_data is not None
+        async with self._data_lock:
+            return dict(summarize_go_eligibility(usage_data, credentials, now=clock))
+
     async def update_quota_baseline(
         self,
         credential: str,
@@ -3267,11 +3099,13 @@ class UsageManager:
             }
         """
         await self._lazy_init()
+        usage_data = self._usage_data
+        assert usage_data is not None
         async with self._data_lock:
             now_ts = time.time()
 
             # Get or create key data structure
-            key_data = self._usage_data.setdefault(
+            key_data = usage_data.setdefault(
                 credential,
                 {
                     "models": {},
@@ -3312,19 +3146,17 @@ class UsageManager:
                 # Estimate max_requests from provider's quota cost
                 # This matches how get_max_requests_for_model() calculates it
                 provider = self._get_provider_from_credential(credential)
-                plugin_instance = self._get_provider_instance(provider)
-                if plugin_instance and hasattr(
-                    plugin_instance, "get_max_requests_for_model"
-                ):
+                plugin_instance = (
+                    self._get_provider_instance(provider) if provider is not None else None
+                )
+                if plugin_instance and hasattr(plugin_instance, "get_max_requests_for_model"):
                     # Get tier from provider's cache
                     tier = getattr(plugin_instance, "project_tier_cache", {}).get(
                         credential, "standard-tier"
                     )
                     # Strip provider prefix from model if present
                     clean_model = model.split("/")[-1] if "/" in model else model
-                    max_requests = plugin_instance.get_max_requests_for_model(
-                        clean_model, tier
-                    )
+                    max_requests = plugin_instance.get_max_requests_for_model(clean_model, tier)
                     used_requests = int((1.0 - remaining_fraction) * max_requests)
                 else:
                     # Fallback: keep existing count if we can't calculate
@@ -3363,11 +3195,9 @@ class UsageManager:
             # Set cooldowns when quota is exhausted
             model_cooldowns = key_data.setdefault("model_cooldowns", {})
             is_exhausted = remaining_fraction <= 0.0
-            cooldown_set_info = (
-                None  # Will be returned if cooldown was newly set/updated
-            )
+            cooldown_set_info = None  # Will be returned if cooldown was newly set/updated
 
-            if is_exhausted and valid_reset_ts:
+            if is_exhausted and valid_reset_ts and reset_timestamp is not None:
                 # Check if there was an existing ACTIVE cooldown before we update
                 # This distinguishes between fresh exhaustion vs refresh of existing state
                 existing_cooldown = model_cooldowns.get(model)
@@ -3377,8 +3207,7 @@ class UsageManager:
 
                 # Only update cooldown if not set or differs by more than 5 minutes
                 should_update = (
-                    existing_cooldown is None
-                    or abs(existing_cooldown - reset_timestamp) > 300
+                    existing_cooldown is None or abs(existing_cooldown - reset_timestamp) > 300
                 )
                 if should_update:
                     model_cooldowns[model] = reset_timestamp
@@ -3401,22 +3230,15 @@ class UsageManager:
                         if cooldown_duration > threshold:
                             rotation_mode = self._get_rotation_mode(provider)
                             if self._is_fair_cycle_enabled(provider, rotation_mode):
-                                priority = self._get_credential_priority(
-                                    credential, provider
-                                )
+                                priority = self._get_credential_priority(credential, provider)
                                 tier_key = self._get_tier_key(provider, priority)
-                                tracking_key = self._get_tracking_key(
-                                    credential, model, provider
-                                )
+                                tracking_key = self._get_tracking_key(credential, model, provider)
                                 self._mark_credential_exhausted(
                                     credential, provider, tier_key, tracking_key
                                 )
 
                 # Defensive clamp: ensure request_count doesn't exceed max when exhausted
-                if (
-                    max_requests is not None
-                    and model_data["request_count"] > max_requests
-                ):
+                if max_requests is not None and model_data["request_count"] > max_requests:
                     model_data["request_count"] = max_requests
                     model_data["quota_display"] = f"{max_requests}/{max_requests}"
 
@@ -3444,13 +3266,9 @@ class UsageManager:
                         other_model_data["request_count"] = synced_count
                         if max_requests is not None:
                             other_model_data["quota_max_requests"] = max_requests
-                            other_model_data["quota_display"] = (
-                                f"{synced_count}/{max_requests}"
-                            )
+                            other_model_data["quota_display"] = f"{synced_count}/{max_requests}"
                         # Sync baseline fields
-                        other_model_data["baseline_remaining_fraction"] = (
-                            remaining_fraction
-                        )
+                        other_model_data["baseline_remaining_fraction"] = remaining_fraction
                         other_model_data["baseline_fetched_at"] = now_ts
                         other_model_data["requests_at_baseline"] = synced_count
                         # Sync reset timestamp if valid
@@ -3476,9 +3294,7 @@ class UsageManager:
                                 and other_model_data["request_count"] > max_requests
                             ):
                                 other_model_data["request_count"] = max_requests
-                                other_model_data["quota_display"] = (
-                                    f"{max_requests}/{max_requests}"
-                                )
+                                other_model_data["quota_display"] = f"{max_requests}/{max_requests}"
 
             lib_logger.debug(
                 f"Updated quota baseline for {mask_credential(credential)} model={model}: "
@@ -3700,12 +3516,8 @@ class UsageManager:
                             cred_requests += model_stats.get("success_count", 0)
                             cred_requests += model_stats.get("failure_count", 0)
                         # Token stats - track cached separately
-                        cred_tokens["input_cached"] += model_stats.get(
-                            "prompt_tokens_cached", 0
-                        )
-                        cred_tokens["input_uncached"] += model_stats.get(
-                            "prompt_tokens", 0
-                        )
+                        cred_tokens["input_cached"] += model_stats.get("prompt_tokens_cached", 0)
+                        cred_tokens["input_uncached"] += model_stats.get("prompt_tokens", 0)
                         cred_tokens["output"] += model_stats.get("completion_tokens", 0)
                         cred_cost += model_stats.get("approx_cost", 0.0)
 
@@ -3716,9 +3528,7 @@ class UsageManager:
                     if not isinstance(model_stats, dict):
                         continue
                     cred_requests += model_stats.get("success_count", 0)
-                    cred_tokens["input_cached"] += model_stats.get(
-                        "prompt_tokens_cached", 0
-                    )
+                    cred_tokens["input_cached"] += model_stats.get("prompt_tokens_cached", 0)
                     cred_tokens["input_uncached"] += model_stats.get("prompt_tokens", 0)
                     cred_tokens["output"] += model_stats.get("completion_tokens", 0)
                     cred_cost += model_stats.get("approx_cost", 0.0)
@@ -3730,15 +3540,9 @@ class UsageManager:
                     if not isinstance(model_stats, dict):
                         continue
                     cred_global_requests += model_stats.get("success_count", 0)
-                    cred_global_tokens["input_cached"] += model_stats.get(
-                        "prompt_tokens_cached", 0
-                    )
-                    cred_global_tokens["input_uncached"] += model_stats.get(
-                        "prompt_tokens", 0
-                    )
-                    cred_global_tokens["output"] += model_stats.get(
-                        "completion_tokens", 0
-                    )
+                    cred_global_tokens["input_cached"] += model_stats.get("prompt_tokens_cached", 0)
+                    cred_global_tokens["input_uncached"] += model_stats.get("prompt_tokens", 0)
+                    cred_global_tokens["output"] += model_stats.get("completion_tokens", 0)
                     cred_global_cost += model_stats.get("approx_cost", 0.0)
 
                 # Add current period stats to global totals
@@ -3775,14 +3579,11 @@ class UsageManager:
                 if include_global:
                     # Calculate global cache percentage
                     global_total_input = (
-                        cred_global_tokens["input_cached"]
-                        + cred_global_tokens["input_uncached"]
+                        cred_global_tokens["input_cached"] + cred_global_tokens["input_uncached"]
                     )
                     global_cache_pct = (
                         round(
-                            cred_global_tokens["input_cached"]
-                            / global_total_input
-                            * 100,
+                            cred_global_tokens["input_cached"] / global_total_input * 100,
                             1,
                         )
                         if global_total_input > 0
@@ -3797,9 +3598,7 @@ class UsageManager:
                             "input_cache_pct": global_cache_pct,
                             "output": cred_global_tokens["output"],
                         },
-                        "approx_cost": cred_global_cost
-                        if cred_global_cost > 0
-                        else None,
+                        "approx_cost": cred_global_cost if cred_global_cost > 0 else None,
                     }
 
                 # Add model-specific data for providers with per-model tracking
@@ -3815,12 +3614,8 @@ class UsageManager:
                             "success_count": model_stats.get("success_count", 0),
                             "failure_count": model_stats.get("failure_count", 0),
                             "prompt_tokens": model_stats.get("prompt_tokens", 0),
-                            "prompt_tokens_cached": model_stats.get(
-                                "prompt_tokens_cached", 0
-                            ),
-                            "completion_tokens": model_stats.get(
-                                "completion_tokens", 0
-                            ),
+                            "prompt_tokens_cached": model_stats.get("prompt_tokens_cached", 0),
+                            "completion_tokens": model_stats.get("completion_tokens", 0),
                             "approx_cost": model_stats.get("approx_cost", 0.0),
                             "window_start_ts": model_stats.get("window_start_ts"),
                             "quota_reset_ts": model_stats.get("quota_reset_ts"),
@@ -3828,9 +3623,7 @@ class UsageManager:
                             "baseline_remaining_fraction": model_stats.get(
                                 "baseline_remaining_fraction"
                             ),
-                            "baseline_fetched_at": model_stats.get(
-                                "baseline_fetched_at"
-                            ),
+                            "baseline_fetched_at": model_stats.get("baseline_fetched_at"),
                             "quota_max_requests": model_stats.get("quota_max_requests"),
                             "quota_display": model_stats.get("quota_display"),
                         }
@@ -3847,22 +3640,19 @@ class UsageManager:
 
                 # Aggregate to global provider totals
                 global_providers[provider]["total_requests"] += cred_global_requests
-                global_providers[provider]["tokens"]["input_cached"] += (
-                    cred_global_tokens["input_cached"]
-                )
-                global_providers[provider]["tokens"]["input_uncached"] += (
-                    cred_global_tokens["input_uncached"]
-                )
-                global_providers[provider]["tokens"]["output"] += cred_global_tokens[
-                    "output"
+                global_providers[provider]["tokens"]["input_cached"] += cred_global_tokens[
+                    "input_cached"
                 ]
+                global_providers[provider]["tokens"]["input_uncached"] += cred_global_tokens[
+                    "input_uncached"
+                ]
+                global_providers[provider]["tokens"]["output"] += cred_global_tokens["output"]
                 global_providers[provider]["approx_cost"] += cred_global_cost
 
         # Calculate cache percentages for each provider
         for provider, prov_stats in providers.items():
             total_input = (
-                prov_stats["tokens"]["input_cached"]
-                + prov_stats["tokens"]["input_uncached"]
+                prov_stats["tokens"]["input_cached"] + prov_stats["tokens"]["input_uncached"]
             )
             if total_input > 0:
                 prov_stats["tokens"]["input_cache_pct"] = round(
@@ -3875,9 +3665,7 @@ class UsageManager:
             # Calculate global cache percentages
             if include_global and provider in global_providers:
                 gp = global_providers[provider]
-                global_total = (
-                    gp["tokens"]["input_cached"] + gp["tokens"]["input_uncached"]
-                )
+                global_total = gp["tokens"]["input_cached"] + gp["tokens"]["input_uncached"]
                 if global_total > 0:
                     gp["tokens"]["input_cache_pct"] = round(
                         gp["tokens"]["input_cached"] / global_total * 100, 1
@@ -3891,19 +3679,13 @@ class UsageManager:
         active_creds = sum(p["active_count"] for p in providers.values())
         exhausted_creds = sum(p["exhausted_count"] for p in providers.values())
         total_requests = sum(p["total_requests"] for p in providers.values())
-        total_input_cached = sum(
-            p["tokens"]["input_cached"] for p in providers.values()
-        )
-        total_input_uncached = sum(
-            p["tokens"]["input_uncached"] for p in providers.values()
-        )
+        total_input_cached = sum(p["tokens"]["input_cached"] for p in providers.values())
+        total_input_uncached = sum(p["tokens"]["input_uncached"] for p in providers.values())
         total_output = sum(p["tokens"]["output"] for p in providers.values())
         total_cost = sum(p["approx_cost"] or 0 for p in providers.values())
 
         total_input = total_input_cached + total_input_uncached
-        input_cache_pct = (
-            round(total_input_cached / total_input * 100, 1) if total_input > 0 else 0
-        )
+        input_cache_pct = round(total_input_cached / total_input * 100, 1) if total_input > 0 else 0
 
         result = {
             "providers": providers,
@@ -3927,21 +3709,15 @@ class UsageManager:
 
         # Build global summary
         if include_global:
-            global_total_requests = sum(
-                gp["total_requests"] for gp in global_providers.values()
-            )
+            global_total_requests = sum(gp["total_requests"] for gp in global_providers.values())
             global_total_input_cached = sum(
                 gp["tokens"]["input_cached"] for gp in global_providers.values()
             )
             global_total_input_uncached = sum(
                 gp["tokens"]["input_uncached"] for gp in global_providers.values()
             )
-            global_total_output = sum(
-                gp["tokens"]["output"] for gp in global_providers.values()
-            )
-            global_total_cost = sum(
-                gp["approx_cost"] or 0 for gp in global_providers.values()
-            )
+            global_total_output = sum(gp["tokens"]["output"] for gp in global_providers.values())
+            global_total_cost = sum(gp["approx_cost"] or 0 for gp in global_providers.values())
 
             global_total_input = global_total_input_cached + global_total_input_uncached
             global_input_cache_pct = (
@@ -3960,9 +3736,7 @@ class UsageManager:
                     "input_cache_pct": global_input_cache_pct,
                     "output": global_total_output,
                 },
-                "approx_total_cost": global_total_cost
-                if global_total_cost > 0
-                else None,
+                "approx_total_cost": global_total_cost if global_total_cost > 0 else None,
             }
 
         return result

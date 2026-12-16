@@ -5,8 +5,20 @@ on:
     types: [opened, synchronize, reopened]
 
 jobs:
+  bot-config:
+    permissions: {}
+    runs-on: ubuntu-latest
+    outputs:
+      configured: ${{ steps.check.outputs.configured }}
+    steps:
+      - id: check
+        env:
+          CONFIGURED: ${{ secrets.BOT_APP_ID != '' && secrets.BOT_PRIVATE_KEY != '' }}
+        run: echo "configured=$CONFIGURED" >> "$GITHUB_OUTPUT"
+
   init-status:
-    if: ${{ secrets.BOT_APP_ID != '' && secrets.BOT_PRIVATE_KEY != '' }}
+    needs: bot-config
+    if: needs.bot-config.outputs.configured == 'true'
     runs-on: ubuntu-latest
     permissions:
       statuses: write

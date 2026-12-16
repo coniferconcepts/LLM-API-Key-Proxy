@@ -230,6 +230,7 @@ After ALL reviews complete:
 - All `gh` commands have GITHUB_TOKEN set
 
 **Git Commands:**
+- The working tree contains the trusted base. Inspect the proposed files with `git show ${PR_HEAD_SHA}:path/to/file`. Keep the PR out of the working tree and do not execute its code.
 - `git diff`, `git show`, `git log` - Analyze changes (if needed beyond the pre-generated diff)
 - All `git*` commands are allowed
 

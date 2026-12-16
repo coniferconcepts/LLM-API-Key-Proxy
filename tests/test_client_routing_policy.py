@@ -6,17 +6,38 @@ from pathlib import Path
 
 import pytest
 
-
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 client_module = importlib.import_module("rotator_library.client")
+headers_module = importlib.import_module("rotator_library.openrouter_headers")
 routing_policy_module = importlib.import_module("rotator_library.routing_policy")
 
 RotatingClient = getattr(client_module, "RotatingClient")
-_merge_openrouter_extra_headers = getattr(client_module, "_merge_openrouter_extra_headers")
 RoutingPolicy = getattr(routing_policy_module, "RoutingPolicy")
 RoutingPolicyError = getattr(routing_policy_module, "RoutingPolicyError")
+
+
+def test_openrouter_header_merge_has_dedicated_module_boundary():
+    # Given the provider-header helper imported from its dedicated module.
+    helper = headers_module.merge_provider_extra_headers
+
+    # When its implementation owner is inspected.
+    owner = helper.__module__
+
+    # Then header adaptation remains outside the oversized client module.
+    assert owner == "rotator_library.openrouter_headers"
+
+
+def test_session_header_alias_order_is_pinned():
+    # request.request_id intentionally ranks before the tuple's final raw x-request-id.
+    assert headers_module._SESSION_HEADER_KEYS == (
+        "x-opencode-session",
+        "x-session-id",
+        "x-conversation-id",
+        "x-grok-conv-id",
+        "x-request-id",
+    )
 
 
 def test_client_helper_rewrites_weighted_router_model():
@@ -62,7 +83,8 @@ def test_load_model_routing_overrides_from_env(monkeypatch):
 
     overrides = client._load_model_routing_overrides_from_env()
 
-    assert overrides["nemotron-3-super"]["primary"] == "ollama"
+    assert overrides["nemotron-3-super"]["primary"] == "ollama_cloud"
+    assert overrides["nemotron-3-super"]["allowed_providers"] == ["ollama_cloud"]
 
 
 def test_invalid_model_routing_overrides_env_fails_closed(monkeypatch):
@@ -133,31 +155,58 @@ def test_client_helper_rewrites_weighted_qwen3_5_model():
     assert decision.excluded_providers == ["opencode_go"]
 
 
+def test_unknown_upstream_alias_error_guides_users_to_weighted_router():
+    client = RotatingClient.__new__(RotatingClient)
+
+    with pytest.raises(ValueError, match="weighted router at port 8001") as exc_info:
+        client._raise_unknown_provider_error("qwen3.5", "qwen3.5")
+
+    message = str(exc_info.value)
+    assert "Plain alias models like 'qwen3.5' belong on the weighted router at port 8001" in message
+    assert "ollama_cloud/qwen3.5" in message
+    assert "opencode_go/..." in message
+
+
+def test_unknown_prefixed_provider_error_keeps_standard_message():
+    client = RotatingClient.__new__(RotatingClient)
+
+    with pytest.raises(
+        ValueError,
+        match="No API keys or OAuth credentials configured for provider: unknown_provider",
+    ):
+        client._raise_unknown_provider_error(
+            "unknown_provider/qwen3.5",
+            "unknown_provider",
+        )
+
+
 def test_merge_openrouter_extra_headers_copies_attribution_from_request():
     class Request:
         headers = {
+            "Authorization": "Bearer inbound-secret",
             "HTTP-Referer": "https://opencode.ai",
             "X-OpenRouter-Title": "OpenCode/opencode-router",
             "X-Title": "OpenCode/opencode-router",
             "X-OpenRouter-Categories": "cli-agent",
         }
 
-    kwargs = _merge_openrouter_extra_headers({"messages": []}, Request())
+    kwargs = headers_module.merge_provider_extra_headers({"messages": []}, Request(), "openrouter")
 
     assert kwargs["extra_headers"]["HTTP-Referer"] == "https://opencode.ai"
     assert kwargs["extra_headers"]["X-OpenRouter-Title"] == "OpenCode/opencode-router"
     assert kwargs["extra_headers"]["X-Title"] == "OpenCode/opencode-router"
     assert kwargs["extra_headers"]["X-OpenRouter-Categories"] == "cli-agent"
+    assert not any(key.casefold() == "authorization" for key in kwargs["extra_headers"])
 
 
-def test_merge_openrouter_extra_headers_preserves_existing_values():
+def test_merge_openrouter_extra_headers_overwrites_attribution_from_request():
     class Request:
         headers = {
             "HTTP-Referer": "https://opencode.ai",
             "X-OpenRouter-Title": "OpenCode/opencode-router",
         }
 
-    kwargs = _merge_openrouter_extra_headers(
+    kwargs = headers_module.merge_provider_extra_headers(
         {
             "extra_headers": {
                 "HTTP-Referer": "https://custom.example",
@@ -165,8 +214,9 @@ def test_merge_openrouter_extra_headers_preserves_existing_values():
             }
         },
         Request(),
+        "openrouter",
     )
 
-    assert kwargs["extra_headers"]["HTTP-Referer"] == "https://custom.example"
+    assert kwargs["extra_headers"]["HTTP-Referer"] == "https://opencode.ai"
     assert kwargs["extra_headers"]["X-OpenRouter-Title"] == "OpenCode/opencode-router"
     assert kwargs["extra_headers"]["Existing"] == "value"

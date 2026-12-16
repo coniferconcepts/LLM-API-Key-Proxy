@@ -43,6 +43,8 @@ DEFAULT_MAX_RETRIES: int = 2
 # Override via environment variable: GLOBAL_TIMEOUT=<seconds>
 DEFAULT_GLOBAL_TIMEOUT: int = 30
 
+DEFAULT_ACQUIRE_TIMEOUT: int = 10
+
 # =============================================================================
 # TIER & PRIORITY DEFAULTS
 # =============================================================================

@@ -17,9 +17,10 @@ from typing import Dict, Any, Set, Optional
 
 from .litellm_providers import (
     SCRAPED_PROVIDERS,
-    get_provider_route,
-    get_provider_api_key_var,
-    get_provider_display_name,
+)
+from .credential_discovery import (
+    discover_api_keys_from_env as discover_api_keys_from_env,
+    normalize_credential_provider as normalize_credential_provider,
 )
 
 lib_logger = logging.getLogger("rotator_library")
@@ -112,10 +113,10 @@ LITELLM_PROVIDERS: Dict[str, Dict[str, Any]] = {
     "together_ai": {
         "category": "cloud",
     },
-    "fireworks_ai": {
+    "fireworks": {
         "category": "cloud",
         "extra_vars": [
-            ("FIREWORKS_AI_API_BASE", "API Base URL (optional)", None),
+            ("FIREWORKS_V2_API_BASE", "API Base URL (optional)", None),
         ],
     },
     "replicate": {
@@ -609,6 +610,22 @@ def _extract_api_key_prefix(api_key_var: str) -> Optional[str]:
 KNOWN_PROVIDERS: Set[str] = _build_known_providers_set()
 
 
+# Provider-specific env aliases whose shell-facing names intentionally differ
+# from the model prefix used at the Mirrowel/LiteLLM boundary.
+#
+# Fireworks Kimi K2.6 uses a subscription-only key (`FIREWORKS_API_V2_KEY`)
+# and API base (`FIREWORKS_V2_API_BASE`) while requests retain the model
+# prefix `fireworks/...`. Normalize the API-base provider name here so the
+# custom OpenAI-compatible rewrite in `convert_for_litellm()` can apply.
+API_BASE_PROVIDER_ALIASES: Dict[str, str] = {
+    "fireworks_v2": "fireworks",
+}
+
+ANTHROPIC_COMPATIBLE_CUSTOM_PROVIDERS: Set[str] = {
+    "opencode_go_messages",
+}
+
+
 def get_provider_ui_config(provider_key: str) -> Dict[str, Any]:
     """Get UI configuration for a provider.
 
@@ -663,6 +680,11 @@ class ProviderConfig:
         for key, value in os.environ.items():
             if key.endswith("_API_BASE") and value:
                 provider = key[:-9].lower()  # Remove _API_BASE
+                provider = API_BASE_PROVIDER_ALIASES.get(provider, provider)
+                if provider in ANTHROPIC_COMPATIBLE_CUSTOM_PROVIDERS and value.rstrip("/").endswith(
+                    "/v1"
+                ):
+                    value = value.rstrip("/")[:-3]
                 self._api_bases[provider] = value.rstrip("/")
 
                 # Track if this is a custom provider (not known to LiteLLM)
@@ -673,9 +695,7 @@ class ProviderConfig:
                         f"(api_base: {value})"
                     )
                 else:
-                    lib_logger.info(
-                        f"Detected API base override for {provider}: {value}"
-                    )
+                    lib_logger.info(f"Detected API base override for {provider}: {value}")
 
     def is_known_provider(self, provider: str) -> bool:
         """Check if provider is known to LiteLLM."""
@@ -693,13 +713,32 @@ class ProviderConfig:
         """Get the set of detected custom provider names."""
         return self._custom_providers.copy()
 
+    @staticmethod
+    def openai_catalog_model_id(model: str) -> str:
+        """Return the bare OpenAI catalog id for route forms like ``openai/gpt-5.6-sol``.
+
+        Router/Mirrowel route identity stays provider-qualified. Local OpenAI-compatible
+        bases (codex-lb) allowlist bare catalog ids only; the wire JSON ``model`` field
+        must not include the ``openai/`` route prefix.
+        """
+        if not isinstance(model, str) or not model:
+            return model
+        if "/" not in model:
+            return model
+        provider, remainder = model.split("/", 1)
+        if provider.lower() == "openai" and remainder:
+            return remainder
+        return model
+
     def convert_for_litellm(self, **kwargs) -> Dict[str, Any]:
         """
         Convert model params for LiteLLM call.
 
         Handles:
         - Known provider with _API_BASE: pass api_base as override
+        - OpenAI + local/custom OPENAI_API_BASE: bare catalog model + custom_llm_provider
         - Unknown provider with _API_BASE: convert to openai/, set custom_llm_provider
+        - Bare OpenAI-family model ids (gpt-*, o1/o3/o4-*) when OPENAI_API_BASE is set
         - No _API_BASE configured: pass through unchanged
 
         Args:
@@ -713,7 +752,33 @@ class ProviderConfig:
             return kwargs
 
         # Extract provider from model string (e.g., "openai/gpt-4" → "openai")
-        provider = model.split("/")[0].lower()
+        if "/" in model:
+            provider = model.split("/", 1)[0].lower()
+        else:
+            # Bare model ids (common after internal resolution): apply openai base when
+            # OPENAI_API_BASE is configured and the id looks like an OpenAI family surface.
+            # Without this, LiteLLM routes sk-clb/* sidecar keys to api.openai.com (403).
+            bare = model.lower()
+            openai_base = self._api_bases.get("openai")
+            if openai_base and (
+                bare.startswith("gpt-")
+                or bare.startswith("o1")
+                or bare.startswith("o3")
+                or bare.startswith("o4")
+                or bare.startswith("chatgpt-")
+            ):
+                kwargs = kwargs.copy()
+                # Wire bare catalog id; explicit openai provider + api_base for routing.
+                kwargs["model"] = model
+                kwargs["custom_llm_provider"] = "openai"
+                kwargs["api_base"] = openai_base
+                kwargs["base_url"] = openai_base
+                lib_logger.info(
+                    "Applying openai api_base to bare model %s -> %s", model, openai_base
+                )
+                return kwargs
+            return kwargs
+
         api_base = self._api_bases.get(provider)
 
         if not api_base:
@@ -723,11 +788,38 @@ class ProviderConfig:
         # Create a copy to avoid modifying the original
         kwargs = kwargs.copy()
 
-        if provider in KNOWN_PROVIDERS:
+        if provider == "openai":
+            # codex-lb and other OpenAI-compatible loopback servers reject
+            # "openai/<catalog-id>" as the JSON model field. Keep LiteLLM on the
+            # openai provider via custom_llm_provider while sending the bare id.
+            bare = self.openai_catalog_model_id(model)
+            kwargs["model"] = bare
+            kwargs["custom_llm_provider"] = "openai"
+            kwargs["api_base"] = api_base
+            kwargs["base_url"] = api_base
+            lib_logger.info(
+                "Applying openai api_base with bare wire model %s (route %s) -> %s",
+                bare,
+                model,
+                api_base,
+            )
+        elif provider in KNOWN_PROVIDERS:
             # Known provider - just add api_base override
             kwargs["api_base"] = api_base
+            # Some LiteLLM versions honor base_url over api_base for openai/*
+            kwargs["base_url"] = api_base
+            lib_logger.info(
+                "Applying api_base override for known provider %s: %s", provider, api_base
+            )
+        elif provider in ANTHROPIC_COMPATIBLE_CUSTOM_PROVIDERS:
+            # Custom provider - route through Anthropic-compatible /messages endpoint.
+            model_name = model.split("/", 1)[1] if "/" in model else model
+            kwargs["model"] = f"anthropic/{model_name}"
+            kwargs["api_base"] = api_base
+            kwargs["custom_llm_provider"] = "anthropic"
             lib_logger.debug(
-                f"Applying api_base override for known provider {provider}: {api_base}"
+                f"Routing custom provider {provider} through anthropic: "
+                f"model={kwargs['model']}, api_base={api_base}"
             )
         else:
             # Custom provider - route through OpenAI-compatible endpoint

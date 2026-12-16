@@ -1,0 +1,40 @@
+# ruff: noqa: F401
+
+from credential_admission_admission_cases import test_busy_admission_has_a_bounded_proxy_busy_error
+from credential_admission_admission_cases import (
+    test_cooldown_only_admission_is_classified_as_credential_exhaustion,
+)
+from credential_admission_admission_cases import (
+    test_expired_admission_budget_does_not_claim_unobserved_exhaustion,
+)
+from credential_admission_admission_cases import (
+    test_ollama_cloud_provider_pool_is_shared_across_models_and_releases,
+)
+from credential_admission_admission_cases import (
+    test_ollama_cloud_provider_pool_stays_at_six_with_extra_credentials,
+)
+from credential_admission_cancellation_cases import (
+    test_client_cancellation_releases_permit_and_next_request_recovers,
+)
+from credential_admission_cancellation_cases import (
+    test_repeated_cancellation_cannot_interrupt_permit_release,
+)
+from credential_admission_cancellation_cases import test_upstream_exception_releases_permit
+from credential_admission_public_contract_cases import (
+    test_proxy_busy_public_contract_is_finite_and_sanitized,
+)
+from credential_admission_public_contract_cases import (
+    test_exhausted_http_and_sse_contracts_are_distinct_and_sanitized,
+)
+from credential_admission_public_contract_cases import (
+    test_credential_metric_and_monitor_classifications_remain_distinct,
+)
+from credential_admission_public_contract_cases import (
+    test_exhausted_dispatch_does_not_retry_the_failed_credential,
+)
+from credential_admission_public_contract_cases import (
+    test_untrusted_stream_category_fails_closed_without_reflection,
+)
+from credential_admission_public_contract_cases import (
+    test_untrusted_exception_category_fails_closed_before_logging_or_lookup,
+)

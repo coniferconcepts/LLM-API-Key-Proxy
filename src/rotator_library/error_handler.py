@@ -4,9 +4,20 @@
 import re
 import json
 import os
+import hashlib
 import logging
-from typing import Optional, Dict, Any
+from typing import Literal, Optional
 import httpx
+
+from .credential_failures import (
+    CredentialFailureClassification as CredentialFailureClassification,
+    build_public_stream_error as build_public_stream_error,
+    classify_credential_failure as classify_credential_failure,
+)
+from .retry_after_parse import (
+    _parse_duration_string as _parse_duration_string,
+    extract_retry_after_from_body as extract_retry_after_from_body,
+)
 
 from litellm.exceptions import (
     APIConnectionError,
@@ -24,108 +35,43 @@ from litellm.exceptions import (
 lib_logger = logging.getLogger("rotator_library")
 
 
-def _parse_duration_string(duration_str: str) -> Optional[int]:
-    """
-    Parse duration strings in various formats to total seconds.
+def is_model_support_error_message(message: str) -> bool:
+    """Return true for model/request compatibility errors wrapped as auth failures."""
 
-    Handles:
-    - Milliseconds: '290.979975ms' -> 1 second (rounds up for sub-second values)
-    - Compound durations: '156h14m36.752463453s', '2h30m', '45m30s'
-    - Simple durations: '562476.752463453s', '3600s', '60m', '2h'
-    - Plain seconds (no unit): '562476'
-
-    Args:
-        duration_str: Duration string to parse
-
-    Returns:
-        Total seconds as integer, or None if parsing fails.
-        For sub-second values, returns at least 1 to avoid retry floods.
-    """
-    if not duration_str:
-        return None
-
-    total_seconds = 0.0
-    remaining = duration_str.strip().lower()
-
-    # Try parsing as plain number first (no units)
-    try:
-        return int(float(remaining))
-    except ValueError:
-        pass
-
-    # Handle pure milliseconds format: "290.979975ms"
-    # MUST check this BEFORE checking 'm' for minutes to avoid misinterpreting 'ms'
-    ms_match = re.match(r"^([\d.]+)ms$", remaining)
-    if ms_match:
-        ms_value = float(ms_match.group(1))
-        seconds = ms_value / 1000.0
-        # Round up to at least 1 second to avoid immediate retry floods
-        return max(1, int(seconds)) if seconds > 0 else 0
-
-    # Parse hours component
-    hour_match = re.match(r"(\d+)h", remaining)
-    if hour_match:
-        total_seconds += int(hour_match.group(1)) * 3600
-        remaining = remaining[hour_match.end() :]
-
-    # Parse minutes component - use negative lookahead to avoid matching 'ms'
-    min_match = re.match(r"(\d+)m(?!s)", remaining)
-    if min_match:
-        total_seconds += int(min_match.group(1)) * 60
-        remaining = remaining[min_match.end() :]
-
-    # Parse seconds component (including decimals like 36.752463453s)
-    sec_match = re.match(r"([\d.]+)s", remaining)
-    if sec_match:
-        total_seconds += float(sec_match.group(1))
-
-    # For sub-second values, round up to at least 1
-    if total_seconds > 0:
-        return max(1, int(total_seconds))
-    return None
-
-
-def extract_retry_after_from_body(error_body: Optional[str]) -> Optional[int]:
-    """
-    Extract the retry-after time from an API error response body.
-
-    Handles various error formats including:
-    - Gemini CLI: "Your quota will reset after 39s."
-    - Antigravity: "quota will reset after 156h14m36s"
-    - Generic: "quota will reset after 120s", "retry after 60s"
-
-    Args:
-        error_body: The raw error response body
-
-    Returns:
-        The retry time in seconds, or None if not found
-    """
-    if not error_body:
-        return None
-
-    # Pattern to match various "reset after" formats - capture the full duration string
-    patterns = [
-        r"quota will reset after\s*([\dhmso.]+)",  # Matches compound: 156h14m36s or 120s
-        r"reset after\s*([\dhmso.]+)",
-        r"retry after\s*([\dhmso.]+)",
-        r"try again in\s*(\d+)\s*seconds?",
-    ]
-
-    for pattern in patterns:
-        match = re.search(pattern, error_body, re.IGNORECASE)
-        if match:
-            duration_str = match.group(1)
-            result = _parse_duration_string(duration_str)
-            if result is not None:
-                return result
-
-    return None
+    text = (message or "").lower()
+    return "not supported for format" in text or ("model" in text and "not supported" in text)
 
 
 class NoAvailableKeysError(Exception):
-    """Raised when no API keys are available for a request after waiting."""
+    """
+    Raised when no API keys are available for a request after waiting.
 
-    pass
+    Attributes:
+        message: Human-readable error message
+        code: Machine-readable classification code (e.g., 'acquisition_timeout_exhausted')
+    """
+
+    def __init__(
+        self,
+        message: str,
+        code: str = "global_timeout_exhausted",
+        diagnostics: dict | None = None,
+        category: str = "proxy_busy",
+        soonest_end: float | None = None,
+    ):
+        super().__init__(message)
+        self.message = message
+        self.code = code
+        self.diagnostics = diagnostics or {}
+        self.soonest_end = soonest_end if soonest_end and soonest_end > 0 else None
+        match category:
+            case "proxy_busy" | "proxy_all_credentials_exhausted":
+                self.category: Literal["proxy_busy", "proxy_all_credentials_exhausted"] = category
+            case _:
+                self.category = "proxy_busy"
+
+    def __str__(self):
+        return f"{self.message} (code={self.code})"
 
 
 class PreRequestCallbackError(Exception):
@@ -153,10 +99,21 @@ class CredentialNeedsReauthError(Exception):
 
     def __init__(self, credential_path: str, message: str = ""):
         self.credential_path = credential_path
-        self.message = (
-            message or f"Credential '{credential_path}' requires re-authentication"
-        )
+        self.message = message or f"Credential '{credential_path}' requires re-authentication"
         super().__init__(self.message)
+
+
+class UpstreamStreamUnavailableError(Exception):
+    """Provider returned no usable async stream (None or missing ``__aiter__``).
+
+    Rotatable provider failure. ``status_code`` is 502. The message is a
+    category token only — never include credentials or the full model string.
+    """
+
+    status_code = 502
+
+    def __init__(self, message: str = "upstream_stream_unavailable"):
+        super().__init__(message)
 
 
 class EmptyResponseError(Exception):
@@ -176,8 +133,7 @@ class EmptyResponseError(Exception):
         self.provider = provider
         self.model = model
         self.message = (
-            message
-            or f"Empty response from {provider}/{model} after multiple retry attempts"
+            message or f"Empty response from {provider}/{model} after multiple retry attempts"
         )
         super().__init__(self.message)
 
@@ -202,8 +158,7 @@ class TransientQuotaError(Exception):
         self.provider = provider
         self.model = model
         self.message = (
-            message
-            or f"Transient 429 from {provider}/{model} after multiple retry attempts"
+            message or f"Transient 429 from {provider}/{model} after multiple retry attempts"
         )
         super().__init__(self.message)
 
@@ -231,6 +186,19 @@ NORMAL_ERROR_TYPES = frozenset(
     }
 )
 
+PUBLIC_FAILURE_CATEGORIES = (
+    ABNORMAL_ERROR_TYPES
+    | NORMAL_ERROR_TYPES
+    | frozenset(
+        {
+            "context_window_exceeded",
+            "credential_reauth_needed",
+            "invalid_request",
+            "unknown",
+        }
+    )
+)
+
 
 def is_abnormal_error(classified_error: "ClassifiedError") -> bool:
     """
@@ -251,13 +219,15 @@ def mask_credential(credential: str) -> str:
     """
     Mask a credential for safe display in logs and error messages.
 
-    - For API keys: shows last 6 characters (e.g., "...xyz123")
+    - For API keys: shows a stable non-secret fingerprint (e.g., "sha256:abcd1234...")
     - For OAuth file paths: shows just the filename (e.g., "antigravity_oauth_1.json")
     """
     if os.path.isfile(credential) or credential.endswith(".json"):
         return os.path.basename(credential)
-    elif len(credential) > 6:
-        return f"...{credential[-6:]}"
+    elif credential.startswith("sha256:"):
+        return credential
+    elif credential:
+        return f"sha256:{hashlib.sha256(credential.encode('utf-8')).hexdigest()[:16]}"
     else:
         return "***"
 
@@ -272,25 +242,24 @@ class RequestErrorAccumulator:
     """
 
     def __init__(self):
-        self.abnormal_errors: list = []  # 403, 401 - always report details
-        self.normal_errors: list = []  # 429, 5xx - summarize only
+        self.abnormal_errors: list = []  # 403, 401 - category and status only
+        self.normal_errors: list = []  # 429, 5xx - category and status only
         self._tried_credentials: set = set()  # Track unique credentials
         self.timeout_occurred: bool = False
         self.model: str = ""
         self.provider: str = ""
 
     def record_error(
-        self, credential: str, classified_error: "ClassifiedError", error_message: str
+        self, credential: str, classified_error: "ClassifiedError", _error_message: str
     ):
-        """Record an error for a credential."""
+        """Record only allowlisted failure metadata for a credential."""
         self._tried_credentials.add(credential)
-        masked_cred = mask_credential(credential)
-
+        category = classified_error.error_type
+        if category not in PUBLIC_FAILURE_CATEGORIES:
+            category = "unknown"
         error_record = {
-            "credential": masked_cred,
-            "error_type": classified_error.error_type,
+            "error_type": category,
             "status_code": classified_error.status_code,
-            "message": self._truncate_message(error_message, 150),
         }
 
         if is_abnormal_error(classified_error):
@@ -302,14 +271,6 @@ class RequestErrorAccumulator:
     def total_credentials_tried(self) -> int:
         """Return the number of unique credentials tried."""
         return len(self._tried_credentials)
-
-    def _truncate_message(self, message: str, max_length: int = 150) -> str:
-        """Truncate error message for readability."""
-        # Take first line and truncate
-        first_line = message.split("\n")[0]
-        if len(first_line) > max_length:
-            return first_line[:max_length] + "..."
-        return first_line
 
     def has_errors(self) -> bool:
         """Check if any errors were recorded."""
@@ -325,7 +286,7 @@ class RequestErrorAccumulator:
             return ""
 
         # Count by type
-        counts = {}
+        counts: dict[str, int] = {}
         for err in self.normal_errors:
             err_type = err["error_type"]
             counts[err_type] = counts.get(err_type, 0) + 1
@@ -333,6 +294,18 @@ class RequestErrorAccumulator:
         # Build summary like "3 rate_limit, 1 server_error"
         parts = [f"{count} {err_type}" for err_type, count in counts.items()]
         return ", ".join(parts)
+
+    def record_acquisition_diagnostics(self, _diagnostics: dict):
+        """Accept legacy diagnostics without retaining provider-controlled values."""
+        return None
+
+    def get_failure_categories(self) -> dict[str, int]:
+        """Return low-cardinality counts by classified failure category."""
+        counts: dict[str, int] = {}
+        for error in self.abnormal_errors + self.normal_errors:
+            category = error["error_type"]
+            counts[category] = counts.get(category, 0) + 1
+        return counts
 
     def build_client_error_response(self) -> dict:
         """
@@ -343,59 +316,29 @@ class RequestErrorAccumulator:
         # Determine the primary failure reason
         if self.timeout_occurred:
             error_type = "proxy_timeout"
-            base_message = f"Request timed out after trying {self.total_credentials_tried} credential(s)"
+            error_code = "global_timeout_exhausted"
+            status = 504
+            message = "The proxy timed out while acquiring an upstream credential."
         else:
-            error_type = "proxy_all_credentials_exhausted"
-            base_message = f"All {self.total_credentials_tried} credential(s) exhausted for {self.provider}"
-
-        # Build human-readable message
-        message_parts = [base_message]
-
-        if self.abnormal_errors:
-            message_parts.append("\n\nCredential issues (require attention):")
-            for err in self.abnormal_errors:
-                status = (
-                    f"HTTP {err['status_code']}"
-                    if err["status_code"] is not None
-                    else err["error_type"]
-                )
-                message_parts.append(
-                    f"\n  • {err['credential']}: {status} - {err['message']}"
-                )
-
-        normal_summary = self.get_normal_error_summary()
-        if normal_summary:
-            if self.abnormal_errors:
-                message_parts.append(
-                    f"\n\nAdditionally: {normal_summary} (expected during normal operation)"
-                )
-            else:
-                message_parts.append(f"\n\nAll failures were: {normal_summary}")
-                message_parts.append(
-                    "\nThis is normal during high load - retry later or add more credentials."
-                )
+            classification = classify_credential_failure("proxy_all_credentials_exhausted")
+            error_type = classification.error_type
+            error_code = classification.code
+            status = classification.status
+            message = classification.message
 
         response = {
             "error": {
-                "message": "".join(message_parts),
+                "message": message,
                 "type": error_type,
+                "code": error_code,
+                "status": status,
                 "details": {
-                    "model": self.model,
-                    "provider": self.provider,
                     "credentials_tried": self.total_credentials_tried,
                     "timeout": self.timeout_occurred,
+                    "failure_categories": self.get_failure_categories(),
                 },
             }
         }
-
-        # Only include abnormal errors in details (they need attention)
-        if self.abnormal_errors:
-            response["error"]["details"]["abnormal_errors"] = self.abnormal_errors
-
-        # Include summary of normal errors
-        if normal_summary:
-            response["error"]["details"]["normal_error_summary"] = normal_summary
-
         return response
 
     def build_log_message(self) -> str:
@@ -404,29 +347,16 @@ class RequestErrorAccumulator:
 
         Shorter than client message, suitable for terminal display.
         """
-        parts = []
-
-        if self.timeout_occurred:
-            parts.append(
-                f"TIMEOUT: {self.total_credentials_tried} creds tried for {self.model}"
-            )
-        else:
-            parts.append(
-                f"ALL CREDS EXHAUSTED: {self.total_credentials_tried} tried for {self.model}"
-            )
-
-        if self.abnormal_errors:
-            abnormal_summary = ", ".join(
-                f"{e['credential']}={e['status_code'] or e['error_type']}"
-                for e in self.abnormal_errors
-            )
-            parts.append(f"ISSUES: {abnormal_summary}")
-
-        normal_summary = self.get_normal_error_summary()
-        if normal_summary:
-            parts.append(f"Normal: {normal_summary}")
-
-        return " | ".join(parts)
+        outcome = "timeout" if self.timeout_occurred else "credentials_exhausted"
+        categories = self.get_failure_categories()
+        category_summary = ",".join(
+            f"{category}:{count}" for category, count in sorted(categories.items())
+        )
+        return (
+            f"Request failed category={outcome} "
+            f"credentials_tried={self.total_credentials_tried} "
+            f"failure_categories={category_summary or 'none'}"
+        )
 
 
 class ClassifiedError:
@@ -555,9 +485,7 @@ def get_retry_after(error: Exception) -> Optional[int]:
                 pass  # Might be HTTP date format, skip for now
 
         # Check X-RateLimit-Reset header (Unix timestamp)
-        reset_header = headers.get("x-ratelimit-reset") or headers.get(
-            "X-RateLimit-Reset"
-        )
+        reset_header = headers.get("x-ratelimit-reset") or headers.get("X-RateLimit-Reset")
         if reset_header:
             try:
                 import time
@@ -711,14 +639,6 @@ def classify_error(e: Exception, provider: Optional[str] = None) -> ClassifiedEr
                 original_exception=e,
                 status_code=status_code,
             )
-        if status_code == 403:
-            # 403 Forbidden - credential doesn't have access, should rotate
-            # Could be: IP restriction, account disabled, permission denied, etc.
-            return ClassifiedError(
-                error_type="forbidden",
-                original_exception=e,
-                status_code=status_code,
-            )
         if status_code == 429:
             retry_after = get_retry_after(e)
             # Check if this is a quota error vs rate limit
@@ -775,9 +695,14 @@ def classify_error(e: Exception, provider: Optional[str] = None) -> ClassifiedEr
                 error_type="server_error", original_exception=e, status_code=status_code
             )
 
-    if isinstance(
-        e, (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError)
-    ):  # [NEW]
+    if status_code == 403:
+        return ClassifiedError(
+            error_type="forbidden",
+            original_exception=e,
+            status_code=status_code,
+        )
+
+    if isinstance(e, (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError)):  # [NEW]
         return ClassifiedError(
             error_type="api_connection", original_exception=e, status_code=status_code
         )
@@ -795,6 +720,13 @@ def classify_error(e: Exception, provider: Optional[str] = None) -> ClassifiedEr
             error_type="credential_reauth_needed",
             original_exception=e,
             status_code=401,  # Treat as auth error for reporting purposes
+        )
+
+    if isinstance(e, UpstreamStreamUnavailableError):
+        return ClassifiedError(
+            error_type="server_error",
+            original_exception=e,
+            status_code=getattr(e, "status_code", None) or 502,
         )
 
     if isinstance(e, EmptyResponseError):
@@ -834,6 +766,12 @@ def classify_error(e: Exception, provider: Optional[str] = None) -> ClassifiedEr
         )
 
     if isinstance(e, (AuthenticationError,)):
+        if is_model_support_error_message(str(e)):
+            return ClassifiedError(
+                error_type="invalid_request",
+                original_exception=e,
+                status_code=status_code or 400,
+            )
         return ClassifiedError(
             error_type="authentication",
             original_exception=e,
@@ -871,9 +809,7 @@ def classify_error(e: Exception, provider: Optional[str] = None) -> ClassifiedEr
         )
 
     # Fallback for any other unclassified errors
-    return ClassifiedError(
-        error_type="unknown", original_exception=e, status_code=status_code
-    )
+    return ClassifiedError(error_type="unknown", original_exception=e, status_code=status_code)
 
 
 def is_rate_limit_error(e: Exception) -> bool:

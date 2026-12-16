@@ -515,14 +515,14 @@ jq -n \
 - All `gh` commands are allowed by OPENCODE_PERMISSION and have GITHUB_TOKEN set
 
 **Git Commands:**
-- The PR code is checked out at HEAD - you are in the working directory
+- HEAD is the trusted default branch. Read proposed files with `git show ${PR_HEAD_SHA}:path/to/file`. Do not check out or run PR code.
 - `git show <commit>:<path>` - View file contents at specific commits
 - `git log`, `git diff`, `git ls-files` - Explore history and changes
 - `git cat-file`, `git rev-parse` - Inspect repository objects
 - Use git to understand context and changes, for example:
   ```bash
   git show HEAD:path/to/old/version.js  # See file before changes
-  git diff HEAD^..HEAD -- path/to/file  # See specific file's changes
+  git diff HEAD...${PR_HEAD_SHA} -- path/to/file  # See specific file's changes
   ```
 - All `git*` commands are allowed
 
@@ -556,7 +556,7 @@ jq -n \
 **Key Points:**
 - Each bash command executes in a fresh shell - no persistent variables between commands
 - Use file-based persistence (`/tmp/review_findings.jsonl`) for maintaining state
-- The working directory is the root of the checked-out PR code
+- The working directory contains the trusted default branch. Use the supplied diff for the review.
 - You have full read access to the entire repository
 - All file paths should be relative to repository root or absolute for `/tmp`
 
@@ -591,7 +591,7 @@ ${PULL_REQUEST_CONTEXT}
 - Always use the provided `${PR_HEAD_SHA}` for both the review `commit_id` and the marker `<!-- last_reviewed_sha:${PR_HEAD_SHA} -->` in your review body.
 - Do not scrape or infer the head SHA from comments, reviews, or any textual sources. Do not reuse a previously parsed `last_reviewed_sha` as the `commit_id`.
 - The only purpose of `last_reviewed_sha` is to serve as the base for incremental diffs. It must not replace `${PR_HEAD_SHA}` anywhere.
-- If `${PR_HEAD_SHA}` is missing, prefer a strict fallback of `git rev-parse HEAD` and clearly state this as a warning in your review summary.
+- If `${PR_HEAD_SHA}` is missing, stop the review and report the missing revision.
 
 ---
 
