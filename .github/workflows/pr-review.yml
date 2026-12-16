@@ -17,11 +17,9 @@ on:
         type: string
 
 jobs:
-  review-pr:
+  bot-config:
     # Bot check is in the issue_comment branch - workflow shows "skipped" for bot comments
     if: |
-      secrets.BOT_APP_ID != '' &&
-      secrets.BOT_PRIVATE_KEY != '' &&
       (
         github.event_name == 'workflow_dispatch' ||
         (github.event.action == 'opened' && github.event.pull_request.draft == false) ||
@@ -36,6 +34,19 @@ jobs:
           (contains(github.event.comment.body, '/mirrobot-review') || contains(github.event.comment.body, '/mirrobot_review'))
         )
       )
+    permissions: {}
+    runs-on: ubuntu-latest
+    outputs:
+      configured: ${{ steps.check.outputs.configured }}
+    steps:
+      - id: check
+        env:
+          CONFIGURED: ${{ secrets.BOT_APP_ID != '' && secrets.BOT_PRIVATE_KEY != '' }}
+        run: echo "configured=$CONFIGURED" >> "$GITHUB_OUTPUT"
+
+  review-pr:
+    needs: bot-config
+    if: needs.bot-config.outputs.configured == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -514,7 +525,6 @@ jobs:
             echo "$resolved_sha" > last_review_sha.txt
             # Keep is_first_review as previously set (default false unless none found)
           else
-            if [ "${{ steps.review_type.outputs.is_first_review }}" != "true" ]; then :; fi
             echo "Could not determine last reviewed SHA automatically. Agent will need to identify the last summary in-session."
             echo "last_reviewed_sha=" >> $GITHUB_OUTPUT
             echo "" > last_review_sha.txt

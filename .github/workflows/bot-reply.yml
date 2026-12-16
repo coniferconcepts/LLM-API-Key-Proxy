@@ -5,16 +5,27 @@ on:
     types: [created]
 
 jobs:
-  continuous-reply:
+  bot-config:
     # Skip if comment author is a bot (workflow will show as "skipped")
     if: |
-      secrets.BOT_APP_ID != '' &&
-      secrets.BOT_PRIVATE_KEY != '' &&
       github.event.comment.user.login != 'mirrobot' &&
       github.event.comment.user.login != 'mirrobot-agent' &&
       github.event.comment.user.login != 'mirrobot-agent[bot]' &&
-      (contains(github.event.comment.body, '@mirrobot') || 
+      (contains(github.event.comment.body, '@mirrobot') ||
        contains(github.event.comment.body, '@mirrobot-agent'))
+    permissions: {}
+    runs-on: ubuntu-latest
+    outputs:
+      configured: ${{ steps.check.outputs.configured }}
+    steps:
+      - id: check
+        env:
+          CONFIGURED: ${{ secrets.BOT_APP_ID != '' && secrets.BOT_PRIVATE_KEY != '' }}
+        run: echo "configured=$CONFIGURED" >> "$GITHUB_OUTPUT"
+
+  continuous-reply:
+    needs: bot-config
+    if: needs.bot-config.outputs.configured == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -107,6 +118,7 @@ jobs:
         if: steps.validate.outputs.should_proceed == 'true'
         id: context
         env:
+          COMMENT_BODY: ${{ github.event.comment.body }}
           GH_TOKEN: ${{ steps.setup.outputs.token }}
           BOT_NAMES_JSON: ${{ env.BOT_NAMES_JSON }}
           IGNORE_BOT_NAMES_JSON: ${{ env.IGNORE_BOT_NAMES_JSON }}
@@ -115,7 +127,7 @@ jobs:
           echo "NEW_COMMENT_AUTHOR=${{ github.event.comment.user.login }}" >> $GITHUB_ENV
           # Use a unique delimiter for safety
           COMMENT_DELIMITER="GH_BODY_DELIMITER_$(openssl rand -hex 8)"
-          { echo "NEW_COMMENT_BODY<<$COMMENT_DELIMITER"; echo "${{ github.event.comment.body }}"; echo "$COMMENT_DELIMITER"; } >> "$GITHUB_ENV"
+          { echo "NEW_COMMENT_BODY<<$COMMENT_DELIMITER"; printf '%s\n' "$COMMENT_BODY"; echo "$COMMENT_DELIMITER"; } >> "$GITHUB_ENV"
           # Determine if PR or Issue
           if [ -n '${{ github.event.issue.pull_request }}' ]; then
             IS_PR="true"
