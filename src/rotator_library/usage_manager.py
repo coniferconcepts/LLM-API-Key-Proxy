@@ -21,11 +21,13 @@ from .utils.paths import get_data_file
 from .usage_persistence import (
     project_quota_stats_credentials as project_quota_stats_credentials,
     add_readable_timestamps,
+    serialize_cycle_state,
     safe_usage_data_for_persistence,
 )
 from .usage_concurrency import (
     OLLAMA_CLOUD_PROVIDER,
     ProviderPoolTracker,
+    active_requests,
     enforce_admission_limits,
     provider_from_model,
     provider_pool_capacity,
@@ -36,6 +38,7 @@ from .usage_custom_caps import (
     resolve_custom_cap_config,
     resolve_custom_cap_max,
 )
+from .usage_recovery import restore_usage
 from .usage_provider_state import provider_from_credential
 from .usage_selection import select_weighted_random
 from .config import (
@@ -111,6 +114,7 @@ class UsageManager:
         custom_caps: Optional[
             Dict[str, Dict[Union[int, Tuple[int, ...], str], Dict[str, Dict[str, Any]]]]
         ] = None,
+        credentials: tuple[str, ...] = (),
     ):
         """
         Initialize the UsageManager.
@@ -182,6 +186,7 @@ class UsageManager:
 
         self._data_lock = asyncio.Lock()
         self._provider_pool = ProviderPoolTracker()
+        self._credentials = credentials
         self._usage_data: Optional[Dict] = None
         self._initialized = asyncio.Event()
         self._init_lock = asyncio.Lock()
@@ -1138,17 +1143,7 @@ class UsageManager:
 
         Converts sets to lists for JSON compatibility.
         """
-        result: Dict[str, Any] = {}
-        for provider, tier_data in self._cycle_exhausted.items():
-            result[provider] = {}
-            for tier_key, tracking_data in tier_data.items():
-                result[provider][tier_key] = {}
-                for tracking_key, cycle_data in tracking_data.items():
-                    result[provider][tier_key][tracking_key] = {
-                        "cycle_started_at": cycle_data.get("cycle_started_at"),
-                        "exhausted": list(cycle_data.get("exhausted", set())),
-                    }
-        return result
+        return serialize_cycle_state(self._cycle_exhausted)
 
     def _deserialize_cycle_state(self, data: Dict[str, Any]) -> None:
         """
@@ -1217,7 +1212,10 @@ class UsageManager:
             try:
                 async with aiofiles.open(self.file_path, "r") as f:
                     content = await f.read()
-                    self._usage_data = json.loads(content) if content.strip() else {}
+                    persisted = json.loads(content) if content.strip() else {}
+                    if not isinstance(persisted, dict):
+                        raise ValueError("Usage file must contain a JSON object")
+                    self._usage_data = restore_usage(persisted, self._credentials)
             except FileNotFoundError:
                 # File deleted between exists check and open
                 self._usage_data = {}
@@ -1456,6 +1454,8 @@ class UsageManager:
         needs_saving = False
 
         for key, data in self._usage_data.items():
+            if key == "__fair_cycle__":
+                continue
             reset_config = self._get_usage_reset_config(key)
 
             if reset_config:
@@ -1922,6 +1922,7 @@ class UsageManager:
             self._normalize_model(available_keys[0], model) if available_keys else model
         )
         provider = provider_from_model(model)
+
         provider_credentials = list(dict.fromkeys(all_provider_credentials or available_keys))
         pool_capacity = provider_pool_capacity(provider, len(provider_credentials), max_concurrent)
 
@@ -2044,7 +2045,7 @@ class UsageManager:
                         if not key_state["models_in_use"]:
                             tier1_keys.append((key, usage_count))
                         # Tier 2: Keys that can accept more concurrent requests
-                        elif key_state["models_in_use"].get(model, 0) < effective_max_concurrent:
+                        elif active_requests(key_state, model) < effective_max_concurrent:
                             tier2_keys.append((key, usage_count))
 
                     if rotation_mode == "sequential":
@@ -2100,7 +2101,7 @@ class UsageManager:
                         state = self.key_states[key]
                         async with state["lock"]:
                             current_count = state["models_in_use"].get(model, 0)
-                            if current_count < effective_max_concurrent:
+                            if active_requests(state, model) < effective_max_concurrent:
                                 await reserve_ollama_cloud_slot(
                                     self._provider_pool, provider, model, pool_capacity
                                 )
@@ -2113,7 +2114,7 @@ class UsageManager:
                                 quota_display = self._get_quota_display(key, model)
                                 lib_logger.info(
                                     f"Acquired key {mask_credential(key)} for model {model} "
-                                    f"(tier: {tier_name}, priority: {priority_level}, selection: {selection_method}, concurrent: {state['models_in_use'][model]}/{effective_max_concurrent}, {quota_display})"
+                                    f"(tier: {tier_name}, priority: {priority_level}, selection: {selection_method}, concurrent: {active_requests(state, model)}/{effective_max_concurrent}, {quota_display})"
                                 )
                                 return key
 
@@ -2210,7 +2211,7 @@ class UsageManager:
                         if not key_state["models_in_use"]:
                             tier1_keys.append((key, usage_count))
                         # Tier 2: Keys that can accept more concurrent requests for this model.
-                        elif key_state["models_in_use"].get(model, 0) < effective_max_concurrent:
+                        elif active_requests(key_state, model) < effective_max_concurrent:
                             tier2_keys.append((key, usage_count))
                         else:
                             # At capacity, but a release can make this key available.
@@ -2309,7 +2310,7 @@ class UsageManager:
                     state = self.key_states[key]
                     async with state["lock"]:
                         current_count = state["models_in_use"].get(model, 0)
-                        if current_count < effective_max_concurrent:
+                        if active_requests(state, model) < effective_max_concurrent:
                             await reserve_ollama_cloud_slot(
                                 self._provider_pool, provider, model, pool_capacity
                             )
@@ -2323,7 +2324,7 @@ class UsageManager:
                             quota_display = self._get_quota_display(key, model)
                             lib_logger.info(
                                 f"Acquired key {mask_credential(key)} for model {model} "
-                                f"({tier_info}selection: {selection_method}, concurrent: {state['models_in_use'][model]}/{effective_max_concurrent}, {quota_display})"
+                                f"({tier_info}selection: {selection_method}, concurrent: {active_requests(state, model)}/{effective_max_concurrent}, {quota_display})"
                             )
                             return key
 
@@ -2375,7 +2376,7 @@ class UsageManager:
             lib_logger.info(
                 "Credential admission state",
                 extra={
-                    "active": wait_state["models_in_use"].get(model, 0),
+                    "active": active_requests(wait_state, model),
                     "waiting": wait_state["waiters"],
                     "capacity": wait_capacity,
                 },

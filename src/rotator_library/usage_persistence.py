@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from datetime import datetime
 import hashlib
+import re
 from typing import Any, TypeAlias, TypedDict
 
 from typing_extensions import assert_never
@@ -34,6 +35,12 @@ def _credential_fingerprint(credential: str) -> str:
     """
     digest = hashlib.sha256(credential.encode("utf-8")).hexdigest()[:16]
     return f"credential_sha256:{digest}"
+
+
+def _persisted_id(value: str) -> str:
+    if re.fullmatch(r"credential_sha256:[0-9a-f]{16}", value):
+        return value
+    return _credential_fingerprint(value)
 
 
 def _format_timestamp_local(timestamp: float | None) -> str | None:
@@ -70,9 +77,9 @@ def _safe_cycle_state_for_persistence(value: _PersistenceValue) -> _PersistenceV
         case dict() as mapping:
             return {key: _safe_cycle_state_for_persistence(item) for key, item in mapping.items()}
         case list() as items:
-            return [_credential_fingerprint(str(item)) for item in items]
+            return [_persisted_id(str(item)) for item in items]
         case set() as items:
-            return [_credential_fingerprint(str(item)) for item in sorted(items)]
+            return [_persisted_id(str(item)) for item in sorted(items)]
         case str() | int() | float() | bool() | None:
             return value
         case unreachable:
@@ -87,7 +94,7 @@ def safe_usage_data_for_persistence(
         if credential == "__fair_cycle__":
             safe[credential] = _safe_cycle_state_for_persistence(credential_data)
         else:
-            safe[_credential_fingerprint(credential)] = credential_data
+            safe[_persisted_id(credential)] = credential_data
     return safe
 
 
@@ -106,5 +113,19 @@ def project_quota_stats_credentials(stats: dict[str, Any]) -> dict[str, Any]:
             raw = cred.pop("full_path", None)
             ident = cred.get("identifier")
             if isinstance(ident, str) and not ident.startswith(_ENV_IDENTIFIER_PREFIX):
-                cred["identifier"] = _credential_fingerprint(raw or ident)
+                cred["identifier"] = _persisted_id(raw or ident)
     return stats
+
+
+def serialize_cycle_state(cycles: dict[str, Any]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for provider, tier_data in cycles.items():
+        result[provider] = {}
+        for tier_key, tracking_data in tier_data.items():
+            result[provider][tier_key] = {}
+            for tracking_key, cycle_data in tracking_data.items():
+                result[provider][tier_key][tracking_key] = {
+                    "cycle_started_at": cycle_data.get("cycle_started_at"),
+                    "exhausted": list(cycle_data.get("exhausted", set())),
+                }
+    return result

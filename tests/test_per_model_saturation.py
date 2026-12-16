@@ -190,3 +190,34 @@ async def test_go_flash_busy_slots_do_not_signal_exhaustion(
         await manager.release_key(key, model)
     replacement = await _acquire(manager, credentials, model)
     await manager.release_key(replacement, model)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prioritized", [False, True])
+async def test_go_keys_share_slots_across_models_and_messages(
+    tmp_path: Path, prioritized: bool
+) -> None:
+    manager = _manager(tmp_path)
+    keys = ["fake-a", "fake-b"]
+    models = ["opencode_go/a", "opencode_go/b", "opencode_go_messages/c"]
+
+    async def acquire(model: str, budget: float = 1) -> str:
+        return await manager.acquire_key(
+            keys,
+            model,
+            time.time() + budget,
+            max_concurrent=5,
+            credential_priorities=dict.fromkeys(keys, 1) if prioritized else None,
+        )
+
+    held = [(await acquire(models[i % 3]), models[i % 3]) for i in range(10)]
+    assert [sum(k == key for k, _ in held) for key in keys] == [5, 5]
+    with pytest.raises(NoAvailableKeysError) as error:
+        await acquire(models[2], 0.05)
+    assert error.value.category == "proxy_busy"
+    key, model = held.pop()
+    await manager.release_key(key, model)
+    assert await acquire(models[2]) == key
+    await manager.release_key(key, models[2])
+    for key, model in held:
+        await manager.release_key(key, model)
