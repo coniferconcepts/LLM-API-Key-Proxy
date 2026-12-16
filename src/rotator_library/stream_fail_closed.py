@@ -12,6 +12,7 @@ from .error_handler import (
     ClassifiedError,
     build_public_stream_error,
     classify_error,
+    get_retry_after,
     should_rotate_on_error,
 )
 
@@ -28,7 +29,23 @@ def classify_stream_failure(error, provider):
             if code == 400 and status == "INVALID_ARGUMENT":
                 return ClassifiedError("invalid_request", error, status_code=400)
             if code == 429 and status == "RESOURCE_EXHAUSTED":
-                return ClassifiedError("quota_exceeded", error, status_code=429)
+                # Feed the full envelope to provider-specific and generic timing parsers.
+                # Keep only the sanitized wrapper on the error used for accounting.
+                payload = Exception(json.dumps({"error": detail}))
+                parsed = classify_error(payload, provider=provider)
+                delay = parsed.retry_after
+                if delay is None:
+                    try:
+                        delay = get_retry_after(payload)
+                    except (ValueError, OverflowError, AttributeError, TypeError):
+                        delay = None
+                return ClassifiedError(
+                    "quota_exceeded",
+                    error,
+                    status_code=429,
+                    retry_after=delay,
+                    quota_reset_timestamp=parsed.quota_reset_timestamp,
+                )
     return classify_error(cause if isinstance(cause, Exception) else error, provider=provider)
 
 
