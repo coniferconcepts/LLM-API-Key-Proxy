@@ -24,4 +24,5 @@ This repository is treated as a permanent Conifer Concepts fork for the OpenCode
 
 - Parent repo: `opencode-router`
 - Submodule fork remote: `coniferconcepts/LLM-API-Key-Proxy`
-- Recommended branch for local product evolution: `fork/opencode-runtime`
+- Maintained baseline: `main` on this fork. Start topic branches there and target it for review.
+- The router deploys an explicit submodule commit. Verify the integrated revision before updating that pin.

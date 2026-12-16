@@ -1,6 +1,6 @@
 # Contributing to LLM-API-Key-Proxy
 
-> Fork note: in the OpenCode router environment, this repo is used as a permanent fork. Prefer `origin` on the Conifer Concepts fork and the `fork/opencode-runtime` branch for local runtime/product work.
+> Fork note: in the OpenCode router environment, this repo is used as a permanent fork. Branch from the Conifer Concepts fork’s `origin/main` and target that fork’s `main` for runtime changes. See [the fork policy](FORK_POLICY.md).
 
 Thanks for your interest in contributing! This guide will help you get started.
 
