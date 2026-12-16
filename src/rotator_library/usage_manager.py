@@ -1989,7 +1989,6 @@ class UsageManager:
                     keys_in_priority = priority_groups[priority_level]
 
                     # Determine selection method based on provider's rotation mode
-                    provider = model.split("/")[0] if "/" in model else ""
                     rotation_mode = self._get_rotation_mode(provider)
 
                     # Fair cycle filtering
@@ -2162,10 +2161,9 @@ class UsageManager:
                 best_priority_keys = priority_groups[best_priority]
                 best_wait_key = min(best_priority_keys, key=lambda x: x[1])[0]
                 wait_condition = self.key_states[best_wait_key]["condition"]
-                wait_provider = model.split("/")[0] if "/" in model else ""
-                wait_rotation_mode = self._get_rotation_mode(wait_provider)
+                wait_rotation_mode = self._get_rotation_mode(provider)
                 wait_capacity = max_concurrent * self._get_priority_multiplier(
-                    wait_provider, best_priority, wait_rotation_mode
+                    provider, best_priority, wait_rotation_mode
                 )
 
                 lib_logger.info(
@@ -2176,7 +2174,6 @@ class UsageManager:
                 # Original logic when no priorities specified
 
                 # Determine selection method based on provider's rotation mode
-                provider = model.split("/")[0] if "/" in model else ""
                 rotation_mode = self._get_rotation_mode(provider)
 
                 # Calculate effective concurrency for default priority (999)
@@ -2189,6 +2186,7 @@ class UsageManager:
 
                 tier1_keys = []
                 tier2_keys = []
+                saturated_keys = []
 
                 # First, filter the list of available keys to exclude any on cooldown.
                 async with self._data_lock:
@@ -2214,6 +2212,9 @@ class UsageManager:
                         # Tier 2: Keys that can accept more concurrent requests for this model.
                         elif key_state["models_in_use"].get(model, 0) < effective_max_concurrent:
                             tier2_keys.append((key, usage_count))
+                        else:
+                            # At capacity, but a release can make this key available.
+                            saturated_keys.append((key, usage_count))
 
                 # Fair cycle filtering (non-priority case)
                 if provider and self._is_fair_cycle_enabled(provider, rotation_mode):
@@ -2329,7 +2330,8 @@ class UsageManager:
                 # If all eligible keys are locked, wait for a key to be released.
                 lib_logger.info("All eligible keys are currently locked for this model. Waiting...")
 
-                all_potential_keys = tier1_keys + tier2_keys
+                # Saturated keys are wait candidates only, never acquisition candidates.
+                all_potential_keys = tier1_keys + tier2_keys + saturated_keys
                 if not all_potential_keys:
                     failure_category = "proxy_all_credentials_exhausted"
                     # All credentials are on cooldown - check if waiting makes sense
