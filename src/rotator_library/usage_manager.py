@@ -1989,7 +1989,6 @@ class UsageManager:
                     keys_in_priority = priority_groups[priority_level]
 
                     # Determine selection method based on provider's rotation mode
-                    provider = model.split("/")[0] if "/" in model else ""
                     rotation_mode = self._get_rotation_mode(provider)
 
                     # Fair cycle filtering
@@ -2162,10 +2161,9 @@ class UsageManager:
                 best_priority_keys = priority_groups[best_priority]
                 best_wait_key = min(best_priority_keys, key=lambda x: x[1])[0]
                 wait_condition = self.key_states[best_wait_key]["condition"]
-                wait_provider = model.split("/")[0] if "/" in model else ""
-                wait_rotation_mode = self._get_rotation_mode(wait_provider)
+                wait_rotation_mode = self._get_rotation_mode(provider)
                 wait_capacity = max_concurrent * self._get_priority_multiplier(
-                    wait_provider, best_priority, wait_rotation_mode
+                    provider, best_priority, wait_rotation_mode
                 )
 
                 lib_logger.info(
@@ -2176,7 +2174,6 @@ class UsageManager:
                 # Original logic when no priorities specified
 
                 # Determine selection method based on provider's rotation mode
-                provider = model.split("/")[0] if "/" in model else ""
                 rotation_mode = self._get_rotation_mode(provider)
 
                 # Calculate effective concurrency for default priority (999)
