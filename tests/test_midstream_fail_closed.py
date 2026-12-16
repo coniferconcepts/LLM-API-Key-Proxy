@@ -274,3 +274,29 @@ async def test_midstream_rate_limit_on_last_key_starts_provider_cooldown(
     upstream.assert_awaited_once()
     start_cooldown.assert_awaited_once_with("synthetic", 60)
     client.usage_manager.record_failure.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "status"), [(400, "INVALID_ARGUMENT"), (429, "RESOURCE_EXHAUSTED")]
+)
+async def test_reassembled_error_preserves_key_health(streaming_client, monkeypatch, code, status):
+    client, upstream = streaming_client
+    cooldown = AsyncMock(return_value=False)
+    monkeypatch.setattr(client, "_maybe_start_provider_cooldown_on_rate_limit", cooldown)
+    detail = {"code": code, "status": status, "message": "private-provider-detail"}
+    error = ValueError("Received chunk: " + json.dumps({"error": detail}))
+    upstream.side_effect = [response(1, error), response(1)]
+
+    assert_terminated_after_first_chunk(await collect(client))
+    upstream.assert_awaited_once()
+    client.usage_manager.release_key.assert_awaited_once_with("first-credential", _MODEL)
+    if code == 400:
+        client.usage_manager.record_failure.assert_not_awaited()
+        cooldown.assert_not_awaited()
+    else:
+        cooldown.assert_awaited_once()
+        classified = cooldown.await_args.kwargs["classified_error"]
+        assert (classified.status_code, classified.error_type) == (429, "quota_exceeded")
+        client.usage_manager.record_failure.assert_awaited_once()
+        assert client.usage_manager.record_failure.await_args.args[2] is classified

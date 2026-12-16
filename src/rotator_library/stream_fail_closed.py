@@ -8,9 +8,28 @@ from contextlib import aclosing
 import litellm
 from litellm.exceptions import APIConnectionError
 
-from .error_handler import build_public_stream_error, classify_error, should_rotate_on_error
+from .error_handler import (
+    ClassifiedError,
+    build_public_stream_error,
+    classify_error,
+    should_rotate_on_error,
+)
 
 lib_logger = logging.getLogger("rotator_library")
+
+
+def _classify_stream_failure(error, provider):
+    """Gemini can deliver a JSON error envelope instead of an SDK exception."""
+    cause = getattr(error, "data", error)
+    if isinstance(cause, dict):
+        detail = cause.get("error", cause)
+        if isinstance(detail, dict):
+            code, status = detail.get("code"), detail.get("status")
+            if code == 400 and status == "INVALID_ARGUMENT":
+                return ClassifiedError("invalid_request", error, status_code=400)
+            if code == 429 and status == "RESOURCE_EXHAUSTED":
+                return ClassifiedError("quota_exceeded", error, status_code=429)
+    return classify_error(cause if isinstance(cause, Exception) else error, provider=provider)
 
 
 async def _record_midstream_failure(
@@ -24,7 +43,7 @@ async def _record_midstream_failure(
     """
     original_exc = getattr(error, "data", error)
     try:
-        classified_error = classify_error(original_exc, provider=provider)
+        classified_error = _classify_stream_failure(error, provider)
         if not should_rotate_on_error(classified_error):
             lib_logger.warning(
                 "Streaming request failed after a chunk category=%s status=%s "
