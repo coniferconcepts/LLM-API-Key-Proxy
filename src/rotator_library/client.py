@@ -56,6 +56,7 @@ from .client_stream_guard import (
 )
 from .gemini_safety_settings import apply_default_safety_settings
 from .stream_cleanup import close_stream_with_timeout
+from .stream_fail_closed import midstream_guard
 from .routing_policy import RouteDecision, RoutingPolicy, RoutingPolicyError
 from .transaction_logger import TransactionLogger
 from .utils.paths import get_default_root, get_logs_dir, get_oauth_dir
@@ -2185,6 +2186,8 @@ class RotatingClient:
         error_accumulator = RequestErrorAccumulator()
         error_accumulator.model = model
         error_accumulator.provider = provider
+        # Bookkeeping for a failure after the first chunk (stream_fail_closed.py).
+        fail_closed = midstream_guard(self, provider, credentials_for_provider, tried_creds)
 
         try:
             while len(tried_creds) < len(credentials_for_provider) and time.time() < deadline:
@@ -2309,17 +2312,14 @@ class RotatingClient:
 
                                 key_acquired = False
                                 stream_generator = self._safe_streaming_wrapper(
-                                    response,
-                                    current_cred,
-                                    model,
-                                    request,
-                                    provider_plugin,
+                                    response, current_cred, model, request, provider_plugin
                                 )
 
                                 # Wrap with transaction logging
                                 logged_stream = self._transaction_logging_stream_wrapper(
                                     stream_generator, transaction_logger, kwargs
                                 )
+                                logged_stream = fail_closed(logged_stream, current_cred, model)
 
                                 async with aclosing(logged_stream):
                                     async for chunk in logged_stream:
@@ -2570,17 +2570,14 @@ class RotatingClient:
 
                             key_acquired = False
                             stream_generator = self._safe_streaming_wrapper(
-                                response,
-                                current_cred,
-                                model,
-                                request,
-                                provider_instance,
+                                response, current_cred, model, request, provider_instance
                             )
 
                             # Wrap with transaction logging
                             logged_stream = self._transaction_logging_stream_wrapper(
                                 stream_generator, transaction_logger, kwargs
                             )
+                            logged_stream = fail_closed(logged_stream, current_cred, model)
 
                             async with aclosing(logged_stream):
                                 async for chunk in logged_stream:
