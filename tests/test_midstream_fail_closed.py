@@ -159,14 +159,7 @@ async def test_midstream_bookkeeping_failure_still_stops_without_replaying(
         client.usage_manager.record_failure.side_effect = RuntimeError("usage store down")
     upstream.side_effect = [response(1, error), response(1)]
 
-    chunks = await collect(client)
-
-    assert len(chunks) == 3
-    assert "part-0" in chunks[0]
-    terminal = json.loads(chunks[1].removeprefix("data: "))
-    assert terminal == client_module.build_public_stream_error("internal_error")
-    assert chunks[2] == "data: [DONE]\n\n"
-    assert "private-provider-detail" not in "".join(chunks)
+    assert_terminated_after_first_chunk(await collect(client))
     upstream.assert_awaited_once()
     client.usage_manager.acquire_key.assert_awaited_once()
     assert client.usage_manager.record_failure.await_count == (1 if broken == "record" else 0)
@@ -219,9 +212,7 @@ async def test_midstream_non_rotatable_error_leaves_key_healthy(
     monkeypatch.setattr(client, "_maybe_start_provider_cooldown_on_rate_limit", cooldown)
     upstream.side_effect = [response(1, error), response(1)]
 
-    chunks = await collect(client)
-
-    assert_terminated_after_first_chunk(chunks)
+    assert_terminated_after_first_chunk(await collect(client))
     upstream.assert_awaited_once()
     client.usage_manager.record_failure.assert_not_awaited()
     cooldown.assert_not_awaited()
@@ -238,9 +229,7 @@ async def test_midstream_quota_error_goes_through_provider_cooldown(streaming_cl
     monkeypatch.setattr(client, "_maybe_start_provider_cooldown_on_rate_limit", cooldown)
     upstream.side_effect = [response(1, error), response(1)]
 
-    chunks = await collect(client)
-
-    assert_terminated_after_first_chunk(chunks)
+    assert_terminated_after_first_chunk(await collect(client))
     upstream.assert_awaited_once()
     cooldown.assert_awaited_once()
     kwargs = cooldown.await_args.kwargs
@@ -268,9 +257,7 @@ async def test_midstream_rate_limit_on_last_key_starts_provider_cooldown(
     assert client_module.classify_error(error, provider="synthetic").error_type == "rate_limit"
     upstream.side_effect = [response(1, error)]
 
-    chunks = await collect(client)
-
-    assert_terminated_after_first_chunk(chunks)
+    assert_terminated_after_first_chunk(await collect(client))
     upstream.assert_awaited_once()
     start_cooldown.assert_awaited_once_with("synthetic", 60)
     client.usage_manager.record_failure.assert_awaited_once()
