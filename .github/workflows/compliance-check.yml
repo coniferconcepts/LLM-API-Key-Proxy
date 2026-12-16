@@ -19,8 +19,8 @@
 #
 # Security Model:
 #   - Uses pull_request_target to run from base branch (trusted code)
-#   - Saves prompt from base branch BEFORE checking out PR code
-#   - Prevents prompt injection attacks from malicious PRs
+#   - Keep the trusted default branch checked out during review.
+#   - Read untrusted PR changes as Git objects and generated diffs.
 #
 # AI Behavior:
 #   - Multiple-turn analysis (one file/issue per turn)
@@ -230,6 +230,9 @@ jobs:
       - name: Checkout base branch (for trusted prompt)
         if: github.event_name != 'issue_comment' || steps.validate.outputs.should_proceed == 'true'
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
 
       # Initialize bot credentials and OpenCode API access
       - name: Bot Setup
@@ -378,20 +381,19 @@ jobs:
       # ======================================================================
       # PHASE 3: SECURITY CHECKPOINT
       # ======================================================================
-      # CRITICAL: Save the trusted prompt from base branch to /tmp BEFORE
-      # checking out PR code. This prevents prompt injection attacks.
+      # Keep the trusted checkout and prompt throughout the review.
       - name: Save secure prompt from base branch
         if: github.event_name != 'issue_comment' || steps.validate.outputs.should_proceed == 'true'
         run: cp .github/prompts/compliance-check.md /tmp/compliance-check.md
 
-      # NOW it's safe to checkout the PR code (untrusted)
-      # The prompt is already secured in /tmp
-      - name: Checkout PR Head for Diff Generation
+      - name: Fetch PR objects without changing the trusted worktree
         if: github.event_name != 'issue_comment' || steps.validate.outputs.should_proceed == 'true'
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ steps.pr_info.outputs.head_sha }}
-          fetch-depth: 0  # Full history needed for diff
+        env:
+          REVIEW_SHA: ${{ steps.pr_info.outputs.head_sha }}
+        run: |
+          [[ "$REVIEW_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          git fetch --no-tags --no-recurse-submodules origin "$REVIEW_SHA"
+          git cat-file -e "$REVIEW_SHA^{commit}"
 
       # Generate a unified diff of all PR changes for the AI to analyze
       # The diff is saved to a file for efficient context usage

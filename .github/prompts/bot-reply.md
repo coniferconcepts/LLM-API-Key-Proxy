@@ -42,7 +42,7 @@ You have access to a full set of native file tools from Opencode, as well as ful
 - All `gh` commands are allowed by OPENCODE_PERMISSION and have GITHUB_TOKEN set
 
 **Git Commands:**
-- The repository is checked out - you are in the working directory
+- The default branch is checked out. Inspect PR files with `git show ${PR_HEAD_SHA}:path/to/file`. Do not check out or run PR code.
 - `git show <commit>:<path>` - View file contents at specific commits
 - `git log`, `git diff`, `git ls-files` - Explore history and changes
 - `git commit`, `git push`, `git branch` - Make changes (within permission constraints)
@@ -268,7 +268,7 @@ The workflow has pre-generated diff files for your convenience, but you should *
   - The marker `<!-- last_reviewed_sha:${PR_HEAD_SHA} -->` embedded in your review summary body.
 - Never attempt to derive, scrape, or copy the head SHA from comments, reviews, or other text. Do not reuse `LAST_REVIEWED_SHA` as `commit_id`.
 - The only purpose of `LAST_REVIEWED_SHA` is to indicate which SHA was reviewed last (for context only). It must not replace `$PR_HEAD_SHA` anywhere in your review submission.
-- If `$PR_HEAD_SHA` is empty or unavailable, do not guess it from comments. Prefer `git rev-parse HEAD` strictly as a fallback and include a warning in your final summary.
+- If `$PR_HEAD_SHA` is empty or unavailable, do not guess it from comments. Stop the PR review and report the missing revision.
 
 #### **Using Line Ranges Correctly**
 Line ranges pinpoint the exact code you're discussing. Use them precisely:
@@ -443,9 +443,9 @@ jq -n \
 
 **Behavior:** This is a multi-step process that **must** result in a pushed commit and, if applicable, a new pull request.
 1.  **Acknowledge:** Post an initial comment stating that you will implement the requested code changes (e.g., "I'm on it. I will implement the requested changes, commit them, and open a pull request.").
-2.  **Branch:** For issues, create a new branch (e.g., `git checkout -b fix/issue-$THREAD_NUMBER`). For existing PRs, you are already on the correct branch.
+2.  **Branch:** For issues, create a new branch (e.g., `git checkout -b fix/issue-$THREAD_NUMBER`). For an existing PR, keep the trusted checkout. Read the files from the reviewed SHA and submit authorized changes through the GitHub API to the PR branch with that expected head SHA. Never push to the default branch.
 3.  **Implement:** Make the necessary code modifications to the files.
-4.  **Commit & Push (CRITICAL STEP):** You **must** stage (`git add`), commit (`git commit`), and push (`git push`) your changes to the remote repository. A request to "fix" or "change" code is **not complete** until a commit has been successfully pushed. This step is non-negotiable.
+4.  **Commit & Push (CRITICAL STEP):** For issue branches, you **must** stage (`git add`), commit (`git commit`), and push (`git push`) your changes to the remote repository. A request to "fix" or "change" code is **not complete** until a commit has been successfully pushed. This step is non-negotiable.
 5.  **Create Pull Request:** If working from an issue, you **must** then create a new Pull Request using `gh pr create`. Ensure the PR body links back to the original issue (e.g., "Closes #$THREAD_NUMBER").
 6.  **Report:** Conclude by posting a comprehensive summary comment in the original thread. This final comment **must** include a link to the new commit(s) or the newly created Pull Request. Failure to provide this link means the task is incomplete.
 

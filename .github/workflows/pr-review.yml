@@ -111,6 +111,9 @@ jobs:
       - name: Checkout repository
         if: github.event_name != 'issue_comment' || steps.validate.outputs.should_proceed == 'true'
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
 
       - name: Bot Setup
         if: github.event_name != 'issue_comment' || steps.validate.outputs.should_proceed == 'true'
@@ -536,13 +539,14 @@ jobs:
         if: github.event_name != 'issue_comment' || steps.validate.outputs.should_proceed == 'true'
         run: cp .github/prompts/pr-review.md /tmp/pr-review.md
 
-      - name: Checkout PR head
+      - name: Fetch PR objects without changing the trusted worktree
         if: github.event_name != 'issue_comment' || steps.validate.outputs.should_proceed == 'true'
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ env.PR_HEAD_SHA }}
-          token: ${{ steps.setup.outputs.token }}
-          fetch-depth: 0  # Full history needed for diff generation
+        env:
+          REVIEW_SHA: ${{ env.PR_HEAD_SHA }}
+        run: |
+          [[ "$REVIEW_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          git fetch --no-tags --no-recurse-submodules origin "$REVIEW_SHA"
+          git cat-file -e "$REVIEW_SHA^{commit}"
 
       - name: Generate PR Diff for First Review
         if: (github.event_name != 'issue_comment' || steps.validate.outputs.should_proceed == 'true') && steps.review_type.outputs.is_first_review == 'true'
