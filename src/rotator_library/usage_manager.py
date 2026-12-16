@@ -2189,6 +2189,7 @@ class UsageManager:
 
                 tier1_keys = []
                 tier2_keys = []
+                saturated_keys = []
 
                 # First, filter the list of available keys to exclude any on cooldown.
                 async with self._data_lock:
@@ -2214,6 +2215,9 @@ class UsageManager:
                         # Tier 2: Keys that can accept more concurrent requests for this model.
                         elif key_state["models_in_use"].get(model, 0) < effective_max_concurrent:
                             tier2_keys.append((key, usage_count))
+                        else:
+                            # At capacity, but a release can make this key available.
+                            saturated_keys.append((key, usage_count))
 
                 # Fair cycle filtering (non-priority case)
                 if provider and self._is_fair_cycle_enabled(provider, rotation_mode):
@@ -2329,7 +2333,8 @@ class UsageManager:
                 # If all eligible keys are locked, wait for a key to be released.
                 lib_logger.info("All eligible keys are currently locked for this model. Waiting...")
 
-                all_potential_keys = tier1_keys + tier2_keys
+                # Saturated keys are wait candidates only, never acquisition candidates.
+                all_potential_keys = tier1_keys + tier2_keys + saturated_keys
                 if not all_potential_keys:
                     failure_category = "proxy_all_credentials_exhausted"
                     # All credentials are on cooldown - check if waiting makes sense
