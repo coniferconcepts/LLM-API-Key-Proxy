@@ -88,7 +88,7 @@ async def test_other_providers_keep_the_existing_acquire_wait(
     deadline = time.time() + 0.05
 
     started = asyncio.get_running_loop().time()
-    with pytest.raises(NoAvailableKeysError):
+    with pytest.raises(NoAvailableKeysError) as captured:
         await manager.acquire_key(
             credentials,
             model,
@@ -97,6 +97,7 @@ async def test_other_providers_keep_the_existing_acquire_wait(
             all_provider_credentials=credentials,
         )
 
+    assert captured.value.category == "proxy_busy"
     assert asyncio.get_running_loop().time() - started >= 0.04
     await manager.release_key(acquired, model)
 
@@ -164,3 +165,28 @@ async def test_cooling_only_is_credential_exhaustion(
     remainders = re.findall(r"only (-?[0-9.]+)s budget remaining", caplog.text)
     assert remainders
     assert all(float(value) >= 0.0 for value in remainders)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cooling_peer", [False, True])
+async def test_go_flash_busy_slots_do_not_signal_exhaustion(
+    tmp_path: Path, cooling_peer: bool
+) -> None:
+    manager = _manager(tmp_path)
+    model = "opencode_go/deepseek-v4.1-flash"
+    credentials = ["go-a", "go-b"]
+    if cooling_peer:
+        manager._usage_data = {"go-b": {"key_cooldown_until": time.time() + 60}}
+    held = [await _acquire(manager, credentials, model) for _ in range(1 if cooling_peer else 2)]
+
+    deadline = time.time() + 0.1
+    with pytest.raises(NoAvailableKeysError) as captured:
+        await manager.acquire_key(
+            credentials, model, deadline, acquire_deadline=deadline, max_concurrent=1
+        )
+    assert captured.value.category == "proxy_busy"
+    assert captured.value.soonest_end is None
+    for key in held:
+        await manager.release_key(key, model)
+    replacement = await _acquire(manager, credentials, model)
+    await manager.release_key(replacement, model)
