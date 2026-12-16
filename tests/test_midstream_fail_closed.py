@@ -159,7 +159,7 @@ async def test_midstream_bookkeeping_failure_still_stops_without_replaying(
         client.usage_manager.record_failure.side_effect = RuntimeError("usage store down")
     upstream.side_effect = [response(1, error), response(1)]
 
-    assert_terminated_after_first_chunk(await collect(client))
+    assert_terminated(await collect(client))
     upstream.assert_awaited_once()
     client.usage_manager.acquire_key.assert_awaited_once()
     assert client.usage_manager.record_failure.await_count == (1 if broken == "record" else 0)
@@ -176,12 +176,13 @@ def context_window_error():
     return client_module.httpx.HTTPStatusError("400", request=request, response=upstream_response)
 
 
-def assert_terminated_after_first_chunk(chunks):
-    assert len(chunks) == 3
-    assert "part-0" in chunks[0]
-    terminal = json.loads(chunks[1].removeprefix("data: "))
+def assert_terminated(chunks, count=1):
+    assert len(chunks) == count + 2
+    if count:
+        assert "part-0" in chunks[0]
+    terminal = json.loads(chunks[-2].removeprefix("data: "))
     assert terminal == client_module.build_public_stream_error("internal_error")
-    assert chunks[2] == "data: [DONE]\n\n"
+    assert chunks[-1] == "data: [DONE]\n\n"
     assert "private-provider-detail" not in "".join(chunks)
 
 
@@ -212,7 +213,7 @@ async def test_midstream_non_rotatable_error_leaves_key_healthy(
     monkeypatch.setattr(client, "_maybe_start_provider_cooldown_on_rate_limit", cooldown)
     upstream.side_effect = [response(1, error), response(1)]
 
-    assert_terminated_after_first_chunk(await collect(client))
+    assert_terminated(await collect(client))
     upstream.assert_awaited_once()
     client.usage_manager.record_failure.assert_not_awaited()
     cooldown.assert_not_awaited()
@@ -229,7 +230,7 @@ async def test_midstream_quota_error_goes_through_provider_cooldown(streaming_cl
     monkeypatch.setattr(client, "_maybe_start_provider_cooldown_on_rate_limit", cooldown)
     upstream.side_effect = [response(1, error), response(1)]
 
-    assert_terminated_after_first_chunk(await collect(client))
+    assert_terminated(await collect(client))
     upstream.assert_awaited_once()
     cooldown.assert_awaited_once()
     kwargs = cooldown.await_args.kwargs
@@ -257,7 +258,7 @@ async def test_midstream_rate_limit_on_last_key_starts_provider_cooldown(
     assert client_module.classify_error(error, provider="synthetic").error_type == "rate_limit"
     upstream.side_effect = [response(1, error)]
 
-    assert_terminated_after_first_chunk(await collect(client))
+    assert_terminated(await collect(client))
     upstream.assert_awaited_once()
     start_cooldown.assert_awaited_once_with("synthetic", 60)
     client.usage_manager.record_failure.assert_awaited_once()
@@ -265,17 +266,18 @@ async def test_midstream_rate_limit_on_last_key_starts_provider_cooldown(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("code", "status"), [(400, "INVALID_ARGUMENT"), (429, "RESOURCE_EXHAUSTED")]
+    ("count", "code", "status"),
+    [(0, 400, "INVALID_ARGUMENT"), (1, 400, "INVALID_ARGUMENT"), (1, 429, "RESOURCE_EXHAUSTED")],
 )
-async def test_reassembled_error_preserves_key_health(streaming_client, monkeypatch, code, status):
+async def test_reassembled_error(streaming_client, monkeypatch, count, code, status):
     client, upstream = streaming_client
     cooldown = AsyncMock(return_value=False)
     monkeypatch.setattr(client, "_maybe_start_provider_cooldown_on_rate_limit", cooldown)
     detail = {"code": code, "status": status, "message": "private-provider-detail"}
     error = ValueError("Received chunk: " + json.dumps({"error": detail}))
-    upstream.side_effect = [response(1, error), response(1)]
-
-    assert_terminated_after_first_chunk(await collect(client))
+    upstream.side_effect = [response(count, error), response(1)]
+    chunks = await collect(client)
+    assert_terminated(chunks, count)
     upstream.assert_awaited_once()
     client.usage_manager.release_key.assert_awaited_once_with("first-credential", _MODEL)
     if code == 400:

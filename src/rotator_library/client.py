@@ -56,7 +56,7 @@ from .client_stream_guard import (
 )
 from .gemini_safety_settings import apply_default_safety_settings
 from .stream_cleanup import close_stream_with_timeout
-from .stream_fail_closed import midstream_guard
+from .stream_fail_closed import classify_stream_failure, midstream_guard
 from .routing_policy import RouteDecision, RoutingPolicy, RoutingPolicyError
 from .transaction_logger import TransactionLogger
 from .utils.paths import get_default_root, get_logs_dir, get_oauth_dir
@@ -2335,7 +2335,7 @@ class RotatingClient:
                                 last_exception = e
                                 # If the exception is our custom wrapper, unwrap the original error
                                 original_exc = getattr(e, "data", e)
-                                classified_error = classify_error(original_exc, provider=provider)
+                                classified_error = classify_stream_failure(e, provider)
                                 error_message = str(original_exc).split("\n")[0]
 
                                 log_failure(
@@ -2597,7 +2597,7 @@ class RotatingClient:
                             cleaned_str = None
                             # The actual exception might be wrapped in our StreamedAPIError.
                             original_exc = getattr(e, "data", e)
-                            classified_error = classify_error(original_exc, provider=provider)
+                            classified_error = classify_stream_failure(e, provider)
 
                             # Check if this error should trigger rotation
                             if not should_rotate_on_error(classified_error):

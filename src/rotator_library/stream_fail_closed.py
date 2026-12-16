@@ -18,7 +18,7 @@ from .error_handler import (
 lib_logger = logging.getLogger("rotator_library")
 
 
-def _classify_stream_failure(error, provider):
+def classify_stream_failure(error, provider):
     """Gemini can deliver a JSON error envelope instead of an SDK exception."""
     cause = getattr(error, "data", error)
     if isinstance(cause, dict):
@@ -43,7 +43,7 @@ async def _record_midstream_failure(
     """
     original_exc = getattr(error, "data", error)
     try:
-        classified_error = _classify_stream_failure(error, provider)
+        classified_error = classify_stream_failure(error, provider)
         if not should_rotate_on_error(classified_error):
             lib_logger.warning(
                 "Streaming request failed after a chunk category=%s status=%s "
