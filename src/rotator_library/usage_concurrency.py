@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
+from .go_usage.eligibility import GO_PROVIDER_NAMES
 from .error_handler import NoAvailableKeysError
 
 OLLAMA_CLOUD_PROVIDER = "ollama_cloud"
@@ -211,3 +212,14 @@ def per_model_is_saturated(
         )
         for key in non_cooling_keys
     )
+
+
+# GO Chat and Messages share credentials. Keep model-specific release
+# counters but check the same credential budget across both protocols.
+def active_requests(state: Mapping[str, Any], model: str) -> int:
+    counts = state["models_in_use"]
+    if provider_from_model(model) in GO_PROVIDER_NAMES:
+        return sum(
+            n for name, n in counts.items() if provider_from_model(name) in GO_PROVIDER_NAMES
+        )
+    return int(counts.get(model, 0))

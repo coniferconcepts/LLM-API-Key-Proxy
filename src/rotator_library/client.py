@@ -163,14 +163,13 @@ class RotatingClient:
             lib_logger.propagate = False
 
         api_keys = api_keys or {}
-        oauth_credentials_were_provided = oauth_credentials is not None
-        oauth_credentials = oauth_credentials or {}
 
         # Filter out providers with empty lists of credentials to ensure validity
         api_keys = {provider: keys for provider, keys in api_keys.items() if keys}
-        oauth_credentials = {
-            provider: paths for provider, paths in oauth_credentials.items() if paths
-        }
+        if oauth_credentials is not None:
+            oauth_credentials = {
+                provider: paths for provider, paths in oauth_credentials.items() if paths
+            }
 
         if not api_keys and not oauth_credentials:
             lib_logger.warning(
@@ -180,7 +179,7 @@ class RotatingClient:
         self.api_keys = api_keys
         # Use provided oauth_credentials directly if available (already discovered by main.py)
         # Only call discover_and_prepare() if no credentials were passed
-        if oauth_credentials_were_provided:
+        if oauth_credentials is not None:
             self.oauth_credentials = oauth_credentials
         else:
             self.credential_manager = CredentialManager(
@@ -498,6 +497,7 @@ class RotatingClient:
 
         self.usage_manager = UsageManager(
             file_path=resolved_usage_path,
+            credentials=tuple(key for keys in all_credentials.values() for key in keys),
             rotation_tolerance=rotation_tolerance,
             provider_rotation_modes=provider_rotation_modes,
             provider_plugins=PROVIDER_PLUGINS,
