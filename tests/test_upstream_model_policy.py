@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import pytest
 
-from rotator_library.upstream_model_policy import evaluate, is_stealth_model
+from rotator_library.upstream_model_policy import (
+    OPENROUTER_ENABLE_ENV,
+    evaluate,
+    is_stealth_model,
+    is_target_allowed,
+)
 
 THIRD_PARTY = [
     "opencode_go",
@@ -157,6 +162,10 @@ def test_names_that_are_not_registered_providers_stay_third_party(target) -> Non
         "nvidia/switchyard",
         "~unbiased/pareto-latest",
         "@preset/house",
+        "x-ai/grok-4.3@preset/my-preset",
+        "x-ai/grok-4.3@PRESET/my-preset",
+        "typesafe/jev-router:nitro",
+        "openrouter/openrouter/hunter-alpha",
     ],
 )
 def test_openrouter_meta_routers_are_denied_even_when_enabled(provider, model) -> None:
@@ -165,9 +174,42 @@ def test_openrouter_meta_routers_are_denied_even_when_enabled(provider, model) -
     assert not evaluate(provider, model).allowed
 
 
-@pytest.mark.parametrize("model", ["z-ai/autoglm-phone", "openrouter/x-ai/grok-4.3", "x/y:free"])
-def test_named_openrouter_models_are_not_mistaken_for_routers(model) -> None:
-    assert evaluate("openrouter", model, allow_openrouter=True).allowed
+@pytest.mark.parametrize("provider", ["openrouter", "openrouter_zdr"])
+@pytest.mark.parametrize(
+    "model",
+    [
+        "z-ai/autoglm-phone",
+        "x-ai/grok-4.3",
+        "x/y:free",
+        "qwen/qwen3-router-7b",
+        "nvidia/switchyard-8b",
+        "some-lab/pareto-coder",
+        "router-labs/some-model",
+        "fusion-labs/some-model",
+        "~moonshotai/kimi-latest",
+    ],
+)
+def test_named_openrouter_models_are_not_mistaken_for_routers(monkeypatch, provider, model) -> None:
+    monkeypatch.setenv(OPENROUTER_ENABLE_ENV, "1")
+    assert evaluate(provider, model, allow_openrouter=True).allowed
+    assert is_target_allowed(f"{provider}/{model}")
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "openrouter/hunter-alpha",  # LiteLLM sends this unchanged, as OpenRouter's own ID.
+        "openrouter/openrouter/hunter-alpha",
+        "OpenRouter/OpenRouter/hunter-alpha",
+        "openrouter//openrouter/hunter-alpha",
+        "openrouter/openrouter/x-ai/grok-4.3",
+        "openrouter_zdr/openrouter/hunter-alpha",
+        "openrouter/x-ai/grok-4.3@preset/my-preset",
+    ],
+)
+def test_the_provider_prefix_is_removed_only_once(monkeypatch, target) -> None:
+    monkeypatch.setenv(OPENROUTER_ENABLE_ENV, "1")
+    assert not is_target_allowed(target)
 
 
 @pytest.mark.parametrize("name", ["big-pickle", "Big_Pickle", "opencode/iceman-1"])

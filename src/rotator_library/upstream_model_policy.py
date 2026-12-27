@@ -75,10 +75,13 @@ _OPEN_WEIGHT: Final = re.compile(
     r"^(?:(?:code|data|embedding|function|med|pali|shield|t5|translate|vault)?gemma(?![a-z])"
     r"|gpt-oss(?![a-z0-9]))"
 )
-# Names under "openrouter/" are OpenRouter's own routers. These also pick a model.
-_OPENROUTER_META: Final = re.compile(
-    r"^(?:auto|free|fusion|bodybuilder|preset)(?![a-z])"
-    r"|(?<![a-z])(?:router|pareto|switchyard)(?![a-z])"
+# Names under "openrouter/" are OpenRouter's own routers. These are the same routers
+# without that namespace, and the other catalog entries that pick a model (2026-12-27).
+_OPENROUTER_BARE_META: Final = re.compile(
+    r"^(?:auto|free|fusion|bodybuilder|pareto|preset)(?![a-z])"
+)
+_OPENROUTER_ROUTERS: Final = frozenset(
+    {"typesafe/jev-router", "nvidia/switchyard", "unbiased/pareto-latest"}
 )
 _STEALTH: Final = re.compile(r"(?<![a-z])(?:big-?pickle|iceman)(?![a-z])")
 
@@ -98,23 +101,35 @@ class UpstreamModelDenied(ValueError):
         self.code = decision.code
 
 
-def _segments(name: str) -> list[str]:
+def _fold(name: str) -> str:
     folded = unicodedata.normalize("NFKC", name).casefold()
-    folded = re.sub(r"[\s_]+", "-", folded.strip())
-    return [part.strip("-~@") for part in folded.split("/") if part.strip("-~@")]
+    return re.sub(r"[\s_]+", "-", folded.strip())
+
+
+def _segments(name: str) -> list[str]:
+    return [part.strip("-~@") for part in _fold(name).split("/") if part.strip("-~@")]
+
+
+def _provider_key(provider: str) -> str:
+    return provider.strip().casefold().replace("-", "_")
 
 
 def is_openrouter(provider: str) -> bool:
     return provider.strip().casefold().startswith("openrouter")
 
 
-def _is_openrouter_meta(model: str) -> bool:
-    """True for a router or preset that chooses the model, however it is written."""
+def _is_openrouter_meta(model: str, *, native: bool) -> bool:
+    """True for a router or preset that chooses the model.
+
+    ``model`` has no provider prefix. ``native`` means that prefix was "openrouter/":
+    LiteLLM sends "openrouter/<name>" unchanged, as an ID in OpenRouter's namespace.
+    """
     segments = _segments(model)
-    named = [part for part in segments if part != "openrouter"]
-    if len(named) < 2 and (len(named) < len(segments) or not named):
+    if "@preset" in _fold(model) or not segments or segments[0] == "openrouter":
         return True
-    return _OPENROUTER_META.search("/".join(named)) is not None
+    if len(segments) == 1:
+        return native or _OPENROUTER_BARE_META.match(segments[0]) is not None
+    return "/".join(segments).partition(":")[0] in _OPENROUTER_ROUTERS
 
 
 def closed_model_vendors(model: str) -> frozenset[str]:
@@ -144,10 +159,15 @@ def is_stealth_model(model: str) -> bool:
 
 
 def evaluate(provider: str, model: str, *, allow_openrouter: bool = False) -> PolicyDecision:
-    """Decide whether ``provider`` may serve ``model`` (a provider prefix is optional)."""
-    provider_key = provider.strip().casefold().replace("-", "_")
+    """Decide whether ``provider`` may serve ``model``.
+
+    One provider prefix on ``model`` is optional and is removed once. Callers that hold
+    a full target pass it whole, so a second "openrouter/" stays visible to the rule.
+    """
+    provider_key = _provider_key(provider)
     head, _, rest = model.strip().partition("/")
-    if rest and head.casefold().replace("-", "_") == provider_key:
+    prefixed = bool(rest) and _provider_key(head) == provider_key
+    if prefixed:
         model = rest
     vendors = closed_model_vendors(model)
     own_vendor = FIRST_PARTY_VENDORS.get(provider_key)
@@ -175,7 +195,8 @@ def evaluate(provider: str, model: str, *, allow_openrouter: bool = False) -> Po
             "OpenRouter is metered and disabled by default. "
             f"The operator can enable it with {OPENROUTER_ENABLE_ENV}=1.",
         )
-    if is_openrouter(provider) and _is_openrouter_meta(model):
+    native = prefixed and provider_key == "openrouter"
+    if is_openrouter(provider) and _is_openrouter_meta(model, native=native):
         return PolicyDecision(
             False,
             "openrouter_auto_model",
@@ -188,15 +209,19 @@ def openrouter_enabled(env: Mapping[str, str] | None = None) -> bool:
     return (os.environ if env is None else env).get(OPENROUTER_ENABLE_ENV, "") == "1"
 
 
+def _evaluate_target(target: str) -> PolicyDecision:
+    provider, separator, _ = target.partition("/")
+    model = target if separator else ""
+    return evaluate(provider, model, allow_openrouter=openrouter_enabled())
+
+
 def is_target_allowed(target: str) -> bool:
-    provider, _, model = target.partition("/")
-    return evaluate(provider, model, allow_openrouter=openrouter_enabled()).allowed
+    return _evaluate_target(target).allowed
 
 
 def require_target_allowed(target: str) -> str:
-    provider, separator, model = target.partition("/")
-    if separator:
-        decision = evaluate(provider, model, allow_openrouter=openrouter_enabled())
+    if "/" in target:
+        decision = _evaluate_target(target)
         if not decision.allowed:
             raise UpstreamModelDenied(decision)
     return target
