@@ -31,7 +31,7 @@ FIRST_PARTY_PROVIDERS: Final = frozenset(
 _CLOSED_VENDORS: Final = r"(?:openai|anthropic|google-ai-studio|google-ai|google|vertex-ai|vertex)"
 _VENDOR_SEGMENT: Final = re.compile(rf"^{_CLOSED_VENDORS}$")
 # "openai.gpt-5", "us.anthropic.claude-...", "anthropic--claude-..."
-_VENDOR_PREFIX: Final = re.compile(rf"^(?:[a-z]{{2,6}}\.)?{_CLOSED_VENDORS}[.:-]+")
+_VENDOR_PREFIX: Final = re.compile(rf"^(?:[a-z]{{2,6}}\.)?{_CLOSED_VENDORS}([.:-]+)")
 
 # These family names identify the vendor wherever they appear in a name.
 _CLOSED_FAMILY: Final = re.compile(
@@ -84,13 +84,16 @@ def is_closed_vendor_model(model: str) -> bool:
         return False
     if any(_CLOSED_FAMILY.search(segment) for segment in segments):
         return True
-    name = _VENDOR_PREFIX.sub("", segments[-1])
+    vendor = _VENDOR_PREFIX.match(segments[-1])
+    name = segments[-1][vendor.end() :] if vendor else segments[-1]
     if _OPEN_WEIGHT.match(name):
         return False
     if _CLOSED_PREFIX.match(name):
         return True
-    # An unrecognized model from one of these vendors is closed until listed.
-    return name != segments[-1] or any(_VENDOR_SEGMENT.match(part) for part in segments[:-1])
+    # An unrecognized model from one of these vendors is closed until listed. A single
+    # hyphen is not a vendor qualifier: "openai-primary" may be any deployment label.
+    qualified = vendor is not None and vendor.group(1) != "-"
+    return qualified or any(_VENDOR_SEGMENT.match(part) for part in segments[:-1])
 
 
 def is_stealth_model(model: str) -> bool:

@@ -55,6 +55,8 @@ CLOSED = [
     "google/lyria-3",
     "openai/sora-2",
     "openai/an-unreleased-name",
+    "openai.an-unreleased-name",
+    "openai-o3",
 ]
 OPEN_OR_OTHER_VENDOR = [
     "gemma4:31b",
@@ -72,6 +74,7 @@ OPEN_OR_OTHER_VENDOR = [
     "grok-4.5",
     "qwen3-max",
     "marco-o1",
+    "openai-primary",
 ]
 
 
