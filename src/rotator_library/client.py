@@ -4,6 +4,7 @@
 import asyncio
 from contextlib import aclosing
 import fnmatch
+from functools import cached_property
 import json
 import re
 import codecs
@@ -18,6 +19,7 @@ import logging
 from pathlib import Path
 from typing import List, Dict, Any, AsyncGenerator, Optional, TYPE_CHECKING, Union, Tuple
 
+from .included import IncludedCapacity
 from .usage_manager import UsageManager, project_quota_stats_credentials
 from .failure_logger import log_failure, configure_failure_logger
 from .error_handler import (
@@ -88,6 +90,10 @@ class RotatingClient:
     A client that intelligently rotates and retries API keys using LiteLLM,
     with support for both streaming and non-streaming responses.
     """
+
+    @cached_property
+    def included(self):
+        return IncludedCapacity(getattr(self, "http_client", None))
 
     def __init__(
         self,
@@ -1448,6 +1454,7 @@ class RotatingClient:
                     await asyncio.sleep(remaining_cooldown)
 
                 creds_to_try = [c for c in credentials_for_provider if c not in tried_creds]
+                creds_to_try = await self.included.filter(provider, creds_to_try, min(deadline, acquire_deadline))
                 if not creds_to_try:
                     break
 
@@ -1519,6 +1526,7 @@ class RotatingClient:
 
                     # Retry loop for custom providers - mirrors streaming path error handling
                     for attempt in range(self.max_retries):
+                        await self.included.filter(provider, [current_cred], deadline)
                         try:
                             lib_logger.info(
                                 f"Attempting call with credential {mask_credential(current_cred)} (Attempt {attempt + 1}/{self.max_retries})"
@@ -1744,6 +1752,7 @@ class RotatingClient:
                     litellm_kwargs = merge_provider_extra_headers(litellm_kwargs, request, provider)
 
                     for attempt in range(self.max_retries):
+                        await self.included.filter(provider, [current_cred], deadline)
                         try:
                             lib_logger.info(
                                 f"Attempting call with credential {mask_credential(current_cred)} (Attempt {attempt + 1}/{self.max_retries})"
@@ -2206,6 +2215,7 @@ class RotatingClient:
                         await asyncio.sleep(remaining_cooldown)
 
                     creds_to_try = [c for c in credentials_for_provider if c not in tried_creds]
+                    creds_to_try = await self.included.filter(provider, creds_to_try, min(deadline, acquire_deadline))
                     if not creds_to_try:
                         lib_logger.warning(
                             f"All credentials for provider {provider} have been tried. No more credentials to rotate to."
@@ -2282,6 +2292,7 @@ class RotatingClient:
                         )
 
                         for attempt in range(self.max_retries):
+                            await self.included.filter(provider, [current_cred], deadline)
                             try:
                                 lib_logger.info(
                                     "Attempting stream attempt=%d/%d",
@@ -2524,6 +2535,7 @@ class RotatingClient:
                         litellm_kwargs["model"] = model.split("/", 1)[1]
 
                     for attempt in range(self.max_retries):
+                        await self.included.filter(provider, [current_cred], deadline)
                         try:
                             lib_logger.info(
                                 "Attempting stream attempt=%d/%d",
