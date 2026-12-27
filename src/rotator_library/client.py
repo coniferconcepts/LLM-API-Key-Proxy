@@ -4,7 +4,6 @@
 import asyncio
 from contextlib import aclosing
 import fnmatch
-from functools import cached_property
 import json
 import re
 import codecs
@@ -19,8 +18,9 @@ import logging
 from pathlib import Path
 from typing import List, Dict, Any, AsyncGenerator, Optional, TYPE_CHECKING, Union, Tuple
 
-from .included import IncludedCapacity
+from .included import IncludedCapacity, IncludedCapacityMixin, hold_rotatable
 from .usage_manager import UsageManager, project_quota_stats_credentials
+from .usage_selection import summarize_availability
 from .failure_logger import log_failure, configure_failure_logger
 from .error_handler import (
     PreRequestCallbackError,
@@ -85,15 +85,11 @@ lib_logger = logging.getLogger("rotator_library")
 lib_logger.propagate = False
 
 
-class RotatingClient:
+class RotatingClient(IncludedCapacityMixin):
     """
     A client that intelligently rotates and retries API keys using LiteLLM,
     with support for both streaming and non-streaming responses.
     """
-
-    @cached_property
-    def included(self):
-        return IncludedCapacity(getattr(self, "http_client", None))
 
     def __init__(
         self,
@@ -1455,10 +1451,8 @@ class RotatingClient:
                     )
                     await asyncio.sleep(remaining_cooldown)
 
-                creds_to_try = [c for c in credentials_for_provider if c not in tried_creds]
-                creds_to_try = await self.included.filter(
-                    provider, creds_to_try, min(deadline, acquire_deadline),
-                    full_pool=set(creds_to_try) == set(self.all_credentials[provider]),
+                creds_to_try = await self.untried_included_credentials(
+                    provider, credentials_for_provider, tried_creds, deadline, acquire_deadline
                 )
                 if not creds_to_try:
                     break
@@ -1467,21 +1461,10 @@ class RotatingClient:
                 availability_stats = await self.usage_manager.get_credential_availability_stats(
                     creds_to_try, model, credential_priorities
                 )
-                available_count = availability_stats["available"]
-                total_count = len(credentials_for_provider)
-                on_cooldown = availability_stats["on_cooldown"]
-                fc_excluded = availability_stats["fair_cycle_excluded"]
-
-                # Build compact exclusion breakdown
-                exclusion_parts = []
-                if on_cooldown > 0:
-                    exclusion_parts.append(f"cd:{on_cooldown}")
-                if fc_excluded > 0:
-                    exclusion_parts.append(f"fc:{fc_excluded}")
-                exclusion_str = f",{','.join(exclusion_parts)}" if exclusion_parts else ""
+                pool = summarize_availability(availability_stats, len(credentials_for_provider))
 
                 lib_logger.info(
-                    f"Acquiring key for model {model}. Tried keys: {len(tried_creds)}/{available_count}({total_count}{exclusion_str})"
+                    f"Acquiring key for model {model}. Tried keys: {len(tried_creds)}/{pool}"
                 )
                 max_concurrent = self.max_concurrent_requests_per_key.get(provider, 1)
                 current_cred = await self.usage_manager.acquire_key(
@@ -2032,11 +2015,9 @@ class RotatingClient:
                             )
                             break  # Try next key for other errors
             except NoAvailableKeysError as exc:
-                if (exc.code != "included_capacity_hold" or not key_acquired
-                        or not set(credentials_for_provider).difference(tried_creds)):
+                # On rotation, finally releases the held permit before the next key is selected.
+                if not hold_rotatable(exc, key_acquired, credentials_for_provider, tried_creds):
                     raise
-                # Release the held permit before selecting another untried key.
-                continue
             finally:
                 if key_acquired and current_cred:
                     await self.usage_manager.release_key(current_cred, model)
@@ -2225,10 +2206,8 @@ class RotatingClient:
                         )
                         await asyncio.sleep(remaining_cooldown)
 
-                    creds_to_try = [c for c in credentials_for_provider if c not in tried_creds]
-                    creds_to_try = await self.included.filter(
-                        provider, creds_to_try, min(deadline, acquire_deadline),
-                        full_pool=set(creds_to_try) == set(self.all_credentials[provider]),
+                    creds_to_try = await self.untried_included_credentials(
+                        provider, credentials_for_provider, tried_creds, deadline, acquire_deadline
                     )
                     if not creds_to_try:
                         lib_logger.warning(
@@ -2240,21 +2219,10 @@ class RotatingClient:
                     availability_stats = await self.usage_manager.get_credential_availability_stats(
                         creds_to_try, model, credential_priorities
                     )
-                    available_count = availability_stats["available"]
-                    total_count = len(credentials_for_provider)
-                    on_cooldown = availability_stats["on_cooldown"]
-                    fc_excluded = availability_stats["fair_cycle_excluded"]
-
-                    # Build compact exclusion breakdown
-                    exclusion_parts = []
-                    if on_cooldown > 0:
-                        exclusion_parts.append(f"cd:{on_cooldown}")
-                    if fc_excluded > 0:
-                        exclusion_parts.append(f"fc:{fc_excluded}")
-                    exclusion_str = f",{','.join(exclusion_parts)}" if exclusion_parts else ""
+                    pool = summarize_availability(availability_stats, len(credentials_for_provider))
 
                     lib_logger.info(
-                        f"Acquiring credential for model {model}. Tried credentials: {len(tried_creds)}/{available_count}({total_count}{exclusion_str})"
+                        f"Acquiring credential for model {model}. Tried credentials: {len(tried_creds)}/{pool}"
                     )
                     max_concurrent = self.max_concurrent_requests_per_key.get(provider, 1)
                     current_cred = await self.usage_manager.acquire_key(
@@ -2816,11 +2784,9 @@ class RotatingClient:
                             break
 
                 except NoAvailableKeysError as exc:
-                    if (exc.code != "included_capacity_hold" or not key_acquired
-                            or not set(credentials_for_provider).difference(tried_creds)):
+                    # On rotation, finally releases the held permit before the next key is selected.
+                    if not hold_rotatable(exc, key_acquired, credentials_for_provider, tried_creds):
                         raise
-                    # Release the held permit before selecting another untried key.
-                    continue
                 finally:
                     if key_acquired and current_cred:
                         await self.usage_manager.release_key(current_cred, model)

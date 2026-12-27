@@ -1,6 +1,8 @@
 """Per-credential included capacity. Never count purchased balances as included."""
 
 import asyncio
+from collections.abc import Collection, Sequence
+from functools import cached_property
 import math
 import os
 import time
@@ -101,7 +103,9 @@ class IncludedCapacity:
             self.cache[identity] = result
             return result
 
-    async def filter(self, provider, keys, deadline, *, full_pool=False):
+    async def filter(
+        self, provider: str, keys: list[str], deadline: float, *, full_pool: bool = False
+    ) -> list[str]:
         if self.mode == "off" or provider not in (*GO, CLOUD) or not keys:
             return keys
         family = "go" if provider in GO else "ollama"
@@ -141,6 +145,43 @@ class IncludedCapacity:
             unique = dict.fromkeys(k for p in providers for k in keys.get(p, []) if k)
             result[family] = await asyncio.gather(*(self.lookup(family, k) for k in unique))
         return result
+
+
+class IncludedCapacityMixin:
+    """Capacity gate glue for RotatingClient, kept out of the client module."""
+
+    all_credentials: dict[str, list[str]]
+
+    @cached_property
+    def included(self) -> IncludedCapacity:
+        return IncludedCapacity(getattr(self, "http_client", None))
+
+    async def untried_included_credentials(
+        self,
+        provider: str,
+        pool: Sequence[str],
+        tried: Collection[str],
+        deadline: float,
+        acquire_deadline: float,
+    ) -> list[str]:
+        untried = [credential for credential in pool if credential not in tried]
+        return await self.included.filter(
+            provider,
+            untried,
+            min(deadline, acquire_deadline),
+            full_pool=set(untried) == set(self.all_credentials[provider]),
+        )
+
+
+def hold_rotatable(
+    error: NoAvailableKeysError, key_acquired: bool, pool: Sequence[str], tried: Collection[str]
+) -> bool:
+    """Only a hold found after acquisition, with another key untried, may rotate."""
+    return (
+        error.code == "included_capacity_hold"
+        and key_acquired
+        and bool(set(pool).difference(tried))
+    )
 
 
 def t3_limits(snapshot, keys):
