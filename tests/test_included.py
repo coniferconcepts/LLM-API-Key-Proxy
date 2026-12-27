@@ -198,3 +198,66 @@ async def test_recheck_rotates_and_releases(tmp_path, stream):
             await client._execute_with_retry(AsyncMock(), request=None, model=model, messages=[])
     assert [call.args[0] for call in manager.release_key.await_args_list] == ["a", "b"]
     assert manager.acquire_key.await_args_list[1].kwargs["available_keys"] == ["b"]
+
+
+def test_capacity_routes_keep_auth_safe_mode_and_off_contract():
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI, HTTPException
+    from fastapi.testclient import TestClient
+    from proxy_app.capacity_routes import build_capacity_router
+
+    state = SimpleNamespace(authorized=True, safe_mode=False)
+
+    async def verify():
+        if not state.authorized:
+            raise HTTPException(status_code=401)
+
+    def reject():
+        if state.safe_mode:
+            raise HTTPException(status_code=409)
+
+    proxy = SimpleNamespace(included=IncludedCapacity(None, "off"), api_keys={})
+    app = FastAPI()
+    app.include_router(build_capacity_router(verify, lambda: proxy, reject))
+    http = TestClient(app)
+    paths = ("/v1/included-capacity", "/v1/t3-limits")
+
+    off = http.get(paths[0])
+    assert off.json() == {"mode": "off", "go": [], "ollama": []}
+    assert http.get(paths[1]).status_code == 503
+    proxy.included.mode = "observe"
+    assert http.get(paths[0]).json() == {"mode": "observe", "go": [], "ollama": []}
+    assert http.get(paths[1]).json() == {"version": 1, "accounts": []}
+    state.safe_mode = True
+    assert [http.get(path).status_code for path in paths] == [409, 409]
+    state.authorized = False
+    assert [http.get(path).status_code for path in paths] == [401, 401]
+    assert http.get("/v1/go-usage-eligibility").status_code == 401
+
+
+@pytest.mark.parametrize(
+    "code, acquired, tried, expected",
+    [
+        ("included_capacity_hold", True, {"a"}, True),
+        ("included_capacity_hold", True, {"a", "b"}, False),
+        ("included_capacity_hold", False, {"a"}, False),
+        ("acquisition_timeout", True, {"a"}, False),
+    ],
+)
+def test_hold_rotatable(code, acquired, tried, expected):
+    from rotator_library.included import hold_rotatable
+
+    error = NoAvailableKeysError("held", code=code)
+    assert hold_rotatable(error, acquired, ["a", "b"], tried) is expected
+
+
+def test_availability_summary_matches_log_format():
+    from rotator_library.usage_selection import summarize_availability
+
+    stats = {"available": 2, "on_cooldown": 0, "fair_cycle_excluded": 0}
+    assert summarize_availability(stats, 3) == "2(3)"
+    stats.update(on_cooldown=1)
+    assert summarize_availability(stats, 3) == "2(3,cd:1)"
+    stats.update(fair_cycle_excluded=4)
+    assert summarize_availability(stats, 3) == "2(3,cd:1,fc:4)"
