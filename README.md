@@ -115,10 +115,10 @@ openai/gpt-4o                    ← OpenAI API
 anthropic/claude-3-5-sonnet      ← Anthropic API
 openrouter/x-ai/grok-4.3         ← OpenRouter (requires ALLOW_METERED_OPENROUTER=1)
 gemini_cli/gemini-2.5-pro        ← Gemini CLI (OAuth)
-antigravity/gemini-3-pro-preview ← Antigravity (Gemini 3, Claude Opus 4.5)
+antigravity/gemini-3-pro-preview ← Antigravity (Gemini 3)
 ```
 
-**Upstream policy:** third-party upstreams (OpenCode Go and Zen, Ollama Cloud, OpenRouter, Fireworks, Chutes and any custom provider) never serve closed OpenAI, Anthropic or Google models. Open-weight models such as Gemma and gpt-oss, and other vendors' models, are allowed. OpenRouter is metered and denied unless `ALLOW_METERED_OPENROUTER=1`. Denied requests get HTTP 400 and make no upstream call. The rules are in `src/rotator_library/upstream_model_policy.py`.
+**Upstream policy:** third-party upstreams (OpenCode Go and Zen, Ollama Cloud, OpenRouter, Fireworks, Chutes and any custom provider) never serve closed OpenAI, Anthropic or Google models. Open-weight models such as Gemma and gpt-oss, and other vendors' models, are allowed. Direct vendor upstreams serve only their own vendor's closed models, so Claude is denied on `antigravity` and `vertex_ai`. OpenRouter is metered and denied unless `ALLOW_METERED_OPENROUTER=1`, and its automatic routers are always denied. Denied requests get HTTP 400 and make no upstream call. The rules are in `src/rotator_library/upstream_model_policy.py`.
 
 ### Usage Examples
 

@@ -8,6 +8,7 @@ import os
 from typing import Any, Final
 
 from .upstream_model_policy import (
+    UpstreamModelDenied,
     is_openrouter,
     is_target_allowed,
     openrouter_enabled,
@@ -38,6 +39,16 @@ def is_model_admitted(model: str) -> bool:
     if configured == "":
         return False
     return model == APPROVED_FIREWORKS_MODEL
+
+
+def is_catalog_visible(model: str, provider: str, resolve: Callable[[str, str], str]) -> bool:
+    """Hide a model that dispatch would refuse, including after its ID is resolved."""
+    if not is_model_admitted(model):
+        return False
+    try:
+        return is_target_allowed(resolve(model, provider))
+    except UpstreamModelDenied:
+        return False
 
 
 def require_admitted_model(model: str) -> None:

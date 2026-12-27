@@ -57,6 +57,14 @@ CLOSED = [
     "openai/an-unreleased-name",
     "openai.an-unreleased-name",
     "openai-o3",
+    "openai-primary",
+    "openai-unreleased",
+    "openai_unreleased",
+    "openai unreleased",
+    "anthropic-next",
+    "vendor/google-next",
+    "o10",
+    "openai/o12-mini",
 ]
 OPEN_OR_OTHER_VENDOR = [
     "gemma4:31b",
@@ -74,8 +82,29 @@ OPEN_OR_OTHER_VENDOR = [
     "grok-4.5",
     "qwen3-max",
     "marco-o1",
-    "openai-primary",
+    "o200k-tokenizer",
+    "yolo10",
+    "openaix-7b",
+    "openai_gpt-oss-20b",
+    "google-gemma-4",
+    "vertex-primary",
 ]
+FIRST_PARTY = {
+    "openai": "openai",
+    "openai_chatgpt": "openai",
+    "anthropic": "anthropic",
+    "gemini": "google",
+    "gemini_cli": "google",
+    "gemini_cli_oauth": "google",
+    "antigravity": "google",
+    "antigravity_oauth": "google",
+    "vertex_ai": "google",
+}
+CLOSED_BY_VENDOR = {
+    "openai": ["gpt-6-luna", "o10", "codex-mini-latest", "openai/sora-2", "text-embedding-3-large"],
+    "anthropic": ["claude-opus-4-5", "Anthropic/Claude-Opus-5", "opus-5", "anthropic-next"],
+    "google": ["gemini-3-pro", "publishers/google/models/veo-3", "text-embedding-005", "imagen-4"],
+}
 
 
 @pytest.mark.parametrize("provider", THIRD_PARTY)
@@ -95,10 +124,62 @@ def test_open_weight_and_other_vendor_models_stay_allowed(provider, model) -> No
     assert default.allowed is not provider.startswith("openrouter")
 
 
-@pytest.mark.parametrize("provider", ["openai", "openai_chatgpt", "anthropic", "gemini"])
-@pytest.mark.parametrize("model", CLOSED)
-def test_first_party_upstreams_are_unrestricted(provider, model) -> None:
+@pytest.mark.parametrize(("provider", "own_vendor"), FIRST_PARTY.items())
+@pytest.mark.parametrize("vendor", CLOSED_BY_VENDOR)
+def test_first_party_upstreams_serve_only_their_own_closed_models(
+    provider, own_vendor, vendor
+) -> None:
+    expected = "first_party" if vendor == own_vendor else "closed_model_wrong_vendor"
+    for model in CLOSED_BY_VENDOR[vendor]:
+        for name in (model, model.upper(), f"{provider}/{model}"):
+            decision = evaluate(provider, name)
+            assert (decision.allowed, decision.code) == (vendor == own_vendor, expected), name
+
+
+@pytest.mark.parametrize("provider", FIRST_PARTY)
+@pytest.mark.parametrize("model", OPEN_OR_OTHER_VENDOR)
+def test_first_party_upstreams_still_serve_other_models(provider, model) -> None:
     assert evaluate(provider, model).code == "first_party"
+
+
+@pytest.mark.parametrize(
+    "target",
+    ["codex_lb/gpt-6-luna", "google/gemini-3-pro", "vertex_ai_beta/gemini-3-pro"],
+)
+def test_names_that_are_not_registered_providers_stay_third_party(target) -> None:
+    assert evaluate(*target.split("/", 1)).code == "closed_model_on_third_party"
+
+
+@pytest.mark.parametrize("provider", ["openrouter", "openrouter_zdr"])
+@pytest.mark.parametrize(
+    "model",
+    [
+        "auto",
+        "/auto",
+        " AUTO:online",
+        "openrouter/auto",
+        "openrouter/openrouter/auto",
+        "openrouter/auto-beta",
+        "openrouter/free",
+        "/free",
+        "openrouter/fusion",
+        "openrouter/pareto-code",
+        "openrouter/bodybuilder",
+        "typesafe/jev-router",
+        "nvidia/switchyard",
+        "~unbiased/pareto-latest",
+        "@preset/house",
+    ],
+)
+def test_openrouter_meta_routers_are_denied_even_when_enabled(provider, model) -> None:
+    decision = evaluate(provider, model, allow_openrouter=True)
+    assert (decision.allowed, decision.code) == (False, "openrouter_auto_model")
+    assert not evaluate(provider, model).allowed
+
+
+@pytest.mark.parametrize("model", ["z-ai/autoglm-phone", "openrouter/x-ai/grok-4.3", "x/y:free"])
+def test_named_openrouter_models_are_not_mistaken_for_routers(model) -> None:
+    assert evaluate("openrouter", model, allow_openrouter=True).allowed
 
 
 @pytest.mark.parametrize("name", ["big-pickle", "Big_Pickle", "opencode/iceman-1"])
@@ -117,6 +198,11 @@ def test_stealth_names_are_recognized_but_not_denied(name) -> None:
         ("openrouter_zdr/x-ai/grok-4.3", "", "openrouter_disabled"),
         ("openrouter_zdr/x-ai/grok-4.3", "true", "openrouter_disabled"),
         ("openrouter/openrouter/auto", "1", "openrouter_auto_model"),
+        ("openrouter//auto", "1", "openrouter_auto_model"),
+        ("openrouter/free", "1", "openrouter_auto_model"),
+        ("antigravity/claude-opus-4-5", "", "closed_model_wrong_vendor"),
+        ("vertex_ai/anthropic/claude-opus-4-5", "", "closed_model_wrong_vendor"),
+        ("antigravity/gemini-3-pro", "", None),
         ("openrouter_zdr/x-ai/grok-4.3", "1", None),
         ("opencode_go/glm-5.3", "", None),
         ("ollama_cloud/gemma4:31b", "", None),
@@ -171,9 +257,15 @@ async def test_catalog_hides_denied_models(monkeypatch, provider, expected) -> N
 
     class Provider:
         async def get_models(self, _credential: str, _client) -> list[str]:
-            return [f"{provider}/glm-5.3", f"{provider}/gpt-6-luna", f"{provider}/claude-opus-5"]
+            names = ["glm-5.3", "gpt-6-luna", "claude-opus-5", "house-model"]
+            return [f"{provider}/{name}" for name in names]
+
+    class Definitions:
+        def get_model_id(self, _provider: str, name: str) -> str:
+            return "gpt-6-luna" if name == "house-model" else name
 
     client = object.__new__(RotatingClient)
+    client.model_definitions = Definitions()
     client._model_list_cache = {}
     client.all_credentials = {provider: ["credential"]}
     client.http_client = None

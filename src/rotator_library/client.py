@@ -2977,7 +2977,7 @@ class RotatingClient(IncludedCapacityMixin):
                     final_models = [
                         m
                         for m in models
-                        if _fa.is_model_admitted(m)
+                        if _fa.is_catalog_visible(m, provider, self._resolve_model_id)
                         and (
                             self._is_model_whitelisted(provider, m)
                             or not self._is_model_ignored(provider, m)
