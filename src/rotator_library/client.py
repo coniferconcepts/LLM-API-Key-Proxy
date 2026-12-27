@@ -842,12 +842,12 @@ class RotatingClient(IncludedCapacityMixin):
             model_id = provider_plugin.model_definitions.get_model_id(provider, model_name)
             if model_id and model_id != model_name:
                 # Return with provider prefix
-                return f"{provider}/{model_id}"
+                return _fa.require_target_allowed(f"{provider}/{model_id}")
 
         # Fallback: use client's own model definitions
         model_id = self.model_definitions.get_model_id(provider, model_name)
         if model_id and model_id != model_name:
-            return f"{provider}/{model_id}"
+            return _fa.require_target_allowed(f"{provider}/{model_id}")
 
         # No conversion needed, return original
         return model
@@ -2942,7 +2942,7 @@ class RotatingClient(IncludedCapacityMixin):
     async def get_available_models(self, provider: str) -> List[str]:
         """Returns a list of available models for a specific provider, with caching."""
         lib_logger.info(f"Getting available models for provider: {provider}")
-        if _fa.fireworks_catalog_unavailable(provider):
+        if _fa.catalog_unavailable(provider):
             return []
         if provider in self._model_list_cache:
             lib_logger.debug(f"Returning cached models for provider: {provider}")

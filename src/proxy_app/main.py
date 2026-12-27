@@ -556,7 +556,7 @@ async def http_exception_handler(request: Request, error: HTTPException) -> JSON
     if request.url.path in {"/v1/messages", "/v1/messages/count_tokens"}:
         return JSONResponse(
             status_code=error.status_code,
-            content=anthropic_error_content(error.status_code),
+            content=anthropic_error_content(error.status_code, error.detail),
             headers=error.headers,
         )
     return JSONResponse(
@@ -780,7 +780,7 @@ def _safe_http_exception(
     code: str | None = None,
 ) -> HTTPException:
     log_safe_exception(context, error, status)
-    detail = public_error_detail(status, code=code)
+    detail = public_error_detail(status, code=code, error=error)
     if raw_logger:
         raw_logger.log_final_response(status_code=status, headers=None, body={"error": detail})
     return HTTPException(status_code=status, detail=detail)

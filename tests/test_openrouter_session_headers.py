@@ -131,6 +131,7 @@ async def test_final_litellm_kwargs_include_provider_headers_at_both_dispatch_se
     provider: str,
     expected_session_header: str,
 ) -> None:
+    monkeypatch.setenv("ALLOW_METERED_OPENROUTER", "1")
     client, _manager = make_client(tmp_path, acquire_timeout=1.0)
     client.all_credentials = {provider: ["synthetic-credential"]}
     client.max_concurrent_requests_per_key = {provider: 1}
