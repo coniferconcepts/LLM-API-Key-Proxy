@@ -37,10 +37,10 @@ def test_go_messages_runtime_base_omits_v1():
     repo_root = Path(__file__).resolve().parents[2]
     if str(repo_root) not in sys.path:
         sys.path.insert(0, str(repo_root))
-    contracts = pytest.importorskip(
-        "router_runtime.provider_endpoint_contracts",
-        reason="needs the parent opencode-router checkout; absent in standalone Mirrowel",
-    )
+    # Skip only when the parent checkout is absent. A broken import must fail.
+    if not (repo_root / "router_runtime").is_dir():
+        pytest.skip("needs the parent opencode-router checkout; absent in standalone Mirrowel")
+    from router_runtime import provider_endpoint_contracts as contracts
 
     contract = contracts.PROVIDER_ENDPOINT_CONTRACTS["opencode_go_messages"]
     assert contract.runtime_base_default == "https://opencode.ai/zen/go"
