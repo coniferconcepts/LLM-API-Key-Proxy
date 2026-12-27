@@ -19,7 +19,7 @@ This project consists of two components:
 - **One Endpoint, Many Providers** — Configure Gemini, OpenAI, Anthropic, and [any LiteLLM-supported provider](https://docs.litellm.ai/docs/providers) once. Access them all through a single API key
 - **Anthropic API Compatible** — Use Claude Code or any Anthropic SDK client with non-Anthropic providers like Gemini, OpenAI, or custom models
 - **Built-in Resilience** — Automatic key rotation, failover on errors, rate limit handling, and intelligent cooldowns
-- **Exclusive Provider Support** — Includes custom providers not available elsewhere: **Antigravity** (Gemini 3 + Claude Sonnet/Opus 4.5), **Gemini CLI**, **Qwen Code**, and **iFlow**
+- **Exclusive Provider Support** — Includes custom providers not available elsewhere: **Antigravity** (Gemini 3 and Gemini 2.5), **Gemini CLI**, **Qwen Code**, and **iFlow**
 
 ---
 
@@ -118,7 +118,28 @@ gemini_cli/gemini-2.5-pro        ← Gemini CLI (OAuth)
 antigravity/gemini-3-pro-preview ← Antigravity (Gemini 3)
 ```
 
-**Upstream policy:** third-party upstreams (OpenCode Go and Zen, Ollama Cloud, OpenRouter, Fireworks, Chutes and any custom provider) never serve closed OpenAI, Anthropic or Google models. Open-weight models such as Gemma and gpt-oss, and other vendors' models, are allowed. Direct vendor upstreams serve only their own vendor's closed models, so Claude is denied on `antigravity` and `vertex_ai`. OpenRouter is metered and denied unless `ALLOW_METERED_OPENROUTER=1`, and its automatic routers are always denied. Denied requests get HTTP 400 and make no upstream call. The rules are in `src/rotator_library/upstream_model_policy.py`.
+### Upstream Policy
+
+Closed OpenAI, Anthropic and Google models are served only by their own vendor's direct upstream:
+
+| Closed models | Providers that may serve them |
+|---------------|-------------------------------|
+| OpenAI (GPT, Codex, o-series, …) | `openai`, `openai_chatgpt` |
+| Anthropic (Claude) | `anthropic` |
+| Google (Gemini, Imagen, Veo, …) | `gemini`, `gemini_cli`, `antigravity`, `vertex_ai` |
+
+Every other provider is third party: OpenCode Go and Zen, Ollama Cloud, OpenRouter, Fireworks, Chutes, NanoGPT, Azure, Bedrock and any custom provider. Third-party upstreams may serve open-weight models, such as Gemma and gpt-oss, and other vendors' models.
+
+A refused request gets HTTP 400 and makes no upstream call. Refused models are also hidden from `/v1/models`.
+
+| Error code | Meaning |
+|------------|---------|
+| `closed_model_wrong_vendor` | A direct vendor upstream was asked for another vendor's closed model, such as `antigravity/claude-opus-4-5` |
+| `closed_model_on_third_party` | A third-party upstream was asked for a closed model, such as `opencode_go/gpt-5` |
+| `openrouter_disabled` | OpenRouter is metered, so every `openrouter*` provider is off unless `ALLOW_METERED_OPENROUTER=1` |
+| `openrouter_auto_model` | An OpenRouter automatic router was requested. These stay refused when OpenRouter is on |
+
+OpenAI-format endpoints return the code and a message. `/v1/messages` returns only the message, in Anthropic's error format. The rules are in `src/rotator_library/upstream_model_policy.py`.
 
 ### Usage Examples
 
@@ -423,18 +444,15 @@ The proxy includes a powerful text-based UI for configuration and management.
 
 - Gemini 3 Pro with `thinkingLevel` support
 - Gemini 2.5 Flash/Flash Lite with thinking mode
-- Claude Opus 4.5 (thinking mode)
-- Claude Sonnet 4.5 (thinking and non-thinking)
-- GPT-OSS 120B Medium
+- Gemini models only: Claude and GPT are refused with `closed_model_wrong_vendor` (see [Upstream Policy](#upstream-policy))
 - Thought signature caching for multi-turn conversations
 - Tool hallucination prevention
 - Quota baseline tracking with background refresh
 - Parallel tool usage instruction injection
 - **Quota Groups**: Models that share quota are automatically grouped:
-  - Claude/GPT-OSS: `claude-sonnet-4-5`, `claude-opus-4-5`, `gpt-oss-120b-medium`
   - Gemini 3 Pro: `gemini-3-pro-high`, `gemini-3-pro-low`, `gemini-3-pro-preview`
   - Gemini 2.5 Flash: `gemini-2.5-flash`, `gemini-2.5-flash-thinking`, `gemini-2.5-flash-lite`
-  - All models in a group deplete the usage of the group equally. So in claude group - it is beneficial to use only Opus, and forget about Sonnet and GPT-OSS.
+  - All models in a group deplete the usage of the group equally.
 
 **Qwen Code:**
 
@@ -625,8 +643,8 @@ CONCURRENCY_MULTIPLIER_ANTIGRAVITY_PRIORITY_2=3
 Models sharing quota limits:
 
 ```env
-# Claude models share quota - when one hits limit, both cool down
-QUOTA_GROUPS_ANTIGRAVITY_CLAUDE="claude-sonnet-4-5,claude-opus-4-5"
+# Gemini Pro models share quota - when one hits limit, both cool down
+QUOTA_GROUPS_GEMINI_CLI_PRO="gemini-2.5-pro,gemini-3-pro-preview"
 ```
 
 </details>
@@ -721,7 +739,7 @@ GEMINI_CLI_QUOTA_REFRESH_INTERVAL=300  # Quota refresh interval in seconds (defa
 </details>
 
 <details>
-<summary><b>Antigravity (Gemini 3 + Claude Opus 4.5)</b></summary>
+<summary><b>Antigravity (Gemini 3)</b></summary>
 
 Access Google's internal Antigravity API for cutting-edge models.
 
@@ -730,9 +748,8 @@ Access Google's internal Antigravity API for cutting-edge models.
 - **Gemini 3 Pro** — with `thinkingLevel` support (low/high)
 - **Gemini 2.5 Flash** — with thinking mode support
 - **Gemini 2.5 Flash Lite** — configurable thinking budget
-- **Claude Opus 4.5** — Anthropic's most powerful model (thinking mode only)
-- **Claude Sonnet 4.5** — supports both thinking and non-thinking modes
-- **GPT-OSS 120B** — OpenAI-compatible model
+
+Claude and GPT models are refused here with `closed_model_wrong_vendor`. Use `anthropic/` or `openai/` instead. See [Upstream Policy](#upstream-policy).
 
 **Setup:**
 
@@ -744,10 +761,9 @@ Access Google's internal Antigravity API for cutting-edge models.
 
 - Thought signature caching for multi-turn conversations
 - Tool hallucination prevention via parameter signature injection
-- Automatic thinking block sanitization for Claude
 - Credential prioritization (paid resets every 5 hours, free weekly)
 - Quota baseline tracking with background refresh (accurate remaining quota estimates)
-- Parallel tool usage instruction injection for Claude
+- Optional parallel tool usage instruction injection for Gemini 3
 
 **Environment Variables:**
 
@@ -761,7 +777,7 @@ ANTIGRAVITY_EMAIL="your-email@gmail.com"
 ANTIGRAVITY_ENABLE_SIGNATURE_CACHE=true
 ANTIGRAVITY_GEMINI3_TOOL_FIX=true
 ANTIGRAVITY_QUOTA_REFRESH_INTERVAL=300  # Quota refresh interval (seconds)
-ANTIGRAVITY_PARALLEL_TOOL_INSTRUCTION_CLAUDE=true  # Parallel tool instruction for Claude
+ANTIGRAVITY_PARALLEL_TOOL_INSTRUCTION_GEMINI3=false  # Parallel tool instruction for Gemini 3
 ```
 
 > **Note:** Gemini 3 models require a paid-tier Google Cloud project.
