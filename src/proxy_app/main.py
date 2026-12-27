@@ -859,6 +859,30 @@ async def credential_summary(
     return build_credential_summary(client)
 
 
+@app.get("/v1/included-capacity")
+async def included_capacity(
+    _=Depends(verify_api_key),
+    client: RotatingClient = Depends(get_rotating_client),
+):
+    reject_non_chat_inference_in_safe_mode()
+    if client.included.mode == "off":
+        return {"mode": "off", "go": [], "ollama": []}
+    return await client.included.snapshot(client.api_keys)
+
+
+@app.get("/v1/t3-limits")
+async def t3_limits_view(
+    _=Depends(verify_api_key),
+    client: RotatingClient = Depends(get_rotating_client),
+):
+    from rotator_library.included import t3_limits
+
+    snapshot = await included_capacity(_, client)
+    if snapshot["mode"] == "off":
+        raise HTTPException(status_code=503)
+    return t3_limits(snapshot, client.api_keys)
+
+
 @app.get("/v1/go-usage-eligibility")
 async def go_usage_eligibility(
     _=Depends(verify_api_key),
