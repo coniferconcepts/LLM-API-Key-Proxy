@@ -520,6 +520,8 @@ class RotatingClient:
         )
         self._model_list_cache = {}
         self.http_client = httpx.AsyncClient(trust_env=trust_env, follow_redirects=False)
+        # Validate the operator mode before accepting any request.
+        self.included = IncludedCapacity(self.http_client)
         self.litellm_shared_session = None
         self.trust_env = trust_env
         self.provider_config = ProviderConfig()
@@ -1454,7 +1456,10 @@ class RotatingClient:
                     await asyncio.sleep(remaining_cooldown)
 
                 creds_to_try = [c for c in credentials_for_provider if c not in tried_creds]
-                creds_to_try = await self.included.filter(provider, creds_to_try, min(deadline, acquire_deadline))
+                creds_to_try = await self.included.filter(
+                    provider, creds_to_try, min(deadline, acquire_deadline),
+                    full_pool=set(creds_to_try) == set(self.all_credentials[provider]),
+                )
                 if not creds_to_try:
                     break
 
@@ -2026,6 +2031,12 @@ class RotatingClient:
                                 current_cred, model, classified_error
                             )
                             break  # Try next key for other errors
+            except NoAvailableKeysError as exc:
+                if (exc.code != "included_capacity_hold" or not key_acquired
+                        or not set(credentials_for_provider).difference(tried_creds)):
+                    raise
+                # Release the held permit before selecting another untried key.
+                continue
             finally:
                 if key_acquired and current_cred:
                     await self.usage_manager.release_key(current_cred, model)
@@ -2215,7 +2226,10 @@ class RotatingClient:
                         await asyncio.sleep(remaining_cooldown)
 
                     creds_to_try = [c for c in credentials_for_provider if c not in tried_creds]
-                    creds_to_try = await self.included.filter(provider, creds_to_try, min(deadline, acquire_deadline))
+                    creds_to_try = await self.included.filter(
+                        provider, creds_to_try, min(deadline, acquire_deadline),
+                        full_pool=set(creds_to_try) == set(self.all_credentials[provider]),
+                    )
                     if not creds_to_try:
                         lib_logger.warning(
                             f"All credentials for provider {provider} have been tried. No more credentials to rotate to."
@@ -2801,6 +2815,12 @@ class RotatingClient:
                             )
                             break
 
+                except NoAvailableKeysError as exc:
+                    if (exc.code != "included_capacity_hold" or not key_acquired
+                            or not set(credentials_for_provider).difference(tried_creds)):
+                        raise
+                    # Release the held permit before selecting another untried key.
+                    continue
                 finally:
                     if key_acquired and current_cred:
                         await self.usage_manager.release_key(current_cred, model)

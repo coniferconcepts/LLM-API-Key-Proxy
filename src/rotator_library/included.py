@@ -101,7 +101,7 @@ class IncludedCapacity:
             self.cache[identity] = result
             return result
 
-    async def filter(self, provider, keys, deadline):
+    async def filter(self, provider, keys, deadline, *, full_pool=False):
         if self.mode == "off" or provider not in (*GO, CLOUD) or not keys:
             return keys
         family = "go" if provider in GO else "ollama"
@@ -120,10 +120,18 @@ class IncludedCapacity:
             if row["state"] == "available" and time.time() < row["expires"]
         ]
         if not eligible:
+            # Only a fresh, unanimous reading for the complete Go pool may
+            # activate the legacy quota-only route to Cloud.
+            exhausted = (
+                full_pool
+                and family == "go"
+                and len(rows) == len(keys)
+                and all(r["state"] == "held" and time.time() < r["expires"] for r in rows)
+            )
             raise NoAvailableKeysError(
                 "Included capacity unavailable",
                 code="included_capacity_hold",
-                category="proxy_busy",
+                category="proxy_all_credentials_exhausted" if exhausted else "proxy_busy",
             )
         return eligible
 
