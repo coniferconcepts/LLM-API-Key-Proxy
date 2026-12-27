@@ -14,6 +14,7 @@ from rotator_library.error_handler import (
     build_public_stream_error,
     classify_credential_failure,
 )
+from rotator_library.upstream_model_policy import DENIAL_CODES, UpstreamModelDenied
 
 _PUBLIC_ERRORS: dict[int, tuple[str, str, str]] = {
     400: ("invalid_request", "invalid_request", "The request is invalid."),
@@ -51,8 +52,13 @@ class FinalResponseLogger(Protocol):
     ) -> None: ...
 
 
-def public_error_detail(status: int, *, code: str | None = None) -> dict[str, Any]:
+def public_error_detail(
+    status: int, *, code: str | None = None, error: BaseException | None = None
+) -> dict[str, Any]:
     error_type, default_code, message = _PUBLIC_ERRORS.get(status, _PUBLIC_ERRORS[500])
+    if isinstance(error, UpstreamModelDenied):
+        # Policy reasons are fixed strings, so they are safe to return verbatim.
+        code, message = error.code, str(error)
     return {
         "type": error_type,
         "code": code or default_code,
@@ -61,9 +67,11 @@ def public_error_detail(status: int, *, code: str | None = None) -> dict[str, An
     }
 
 
-def anthropic_error_content(status: int) -> dict[str, Any]:
+def anthropic_error_content(status: int, denied: Any = None) -> dict[str, Any]:
     """Build the sanitized error envelope required by Anthropic-compatible clients."""
     detail = public_error_detail(status)
+    if isinstance(denied, dict) and denied.get("code") in DENIAL_CODES:
+        detail = denied
     return {
         "type": "error",
         "error": {

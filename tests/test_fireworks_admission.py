@@ -7,6 +7,7 @@ import pytest
 from starlette.testclient import TestClient
 
 from rotator_library.client import RotatingClient
+from rotator_library.model_definitions import ModelDefinitions
 from test_local_transport_safe_mode import _block_catalog_fetches, _import_proxy_main
 
 APPROVED_FIREWORKS_MODEL = "fireworks/accounts/fireworks/models/glm-5p3-flash"
@@ -159,6 +160,7 @@ async def test_fireworks_catalog_admission_matrix(
 
     client = object.__new__(RotatingClient)
     client._model_list_cache = {}
+    client.model_definitions = ModelDefinitions()
     client.all_credentials = {"fireworks": ["credential"]}
     client.http_client = None
     client.whitelist_models = {}
@@ -189,6 +191,7 @@ async def test_non_fireworks_dispatch_and_catalog_are_unchanged_by_fireworks_con
             return ["openai/gpt-5.2", "openai/gpt-5.3"]
 
     client._model_list_cache = {}
+    client.model_definitions = ModelDefinitions()
     client.all_credentials = {"openai": ["credential"]}
     client.http_client = None
     client.whitelist_models = {}
