@@ -553,15 +553,14 @@ Based on empirical testing (see `docs/ANTIGRAVITY_QUOTA_REPORT.md`), quota costs
 
 | Tier | Model Group | Cost per Request | Requests per 100% |
 |------|-------------|------------------|-------------------|
-| standard-tier | Claude/GPT-OSS | 0.40% | 250 |
+| standard-tier | GPT-OSS (`claude` group) | 0.40% | 250 |
 | standard-tier | Gemini 3 Pro | 0.25% | 400 |
 | standard-tier | Gemini 2.5 Flash | 0.0333% | ~3000 |
-| free-tier | Claude/GPT-OSS | 1.333% | 75 |
+| free-tier | GPT-OSS (`claude` group) | 1.333% | 75 |
 | free-tier | Gemini 3 Pro | 0.40% | 250 |
 
 **Model Name Mappings:**
 Some user-facing model names don't exist directly in the API response:
-- `claude-opus-4-5` → `claude-opus-4-5-thinking` (Opus only exists as thinking variant)
 - `gemini-3-pro-preview` → `gemini-3-pro-high` (preview maps to high by default)
 
 #### Key Methods
@@ -604,13 +603,13 @@ Quota baselines are stored in UsageManager's per-model data:
 {
   "credential_path": {
     "models": {
-      "antigravity/claude-sonnet-4-5": {
-        "request_count": 15,
-        "baseline_remaining_fraction": 0.94,
+      "antigravity/gemini-3-pro-preview": {
+        "request_count": 16,
+        "baseline_remaining_fraction": 0.96,
         "baseline_fetched_at": 1734567890.0,
-        "requests_at_baseline": 15,
-        "quota_max_requests": 250,
-        "quota_display": "15/250"
+        "requests_at_baseline": 16,
+        "quota_max_requests": 400,
+        "quota_display": "16/400"
       }
     }
   }
@@ -801,7 +800,7 @@ Fair Cycle Rotation ensures each credential is used at least once before any cre
 
 **Logging Format:**
 ```
-Acquiring key for model antigravity/claude-opus-4.5. Tried keys: 0/12(17,cd:3,fc:2)
+Acquiring key for model antigravity/gemini-3-pro-preview. Tried keys: 0/12(17,cd:3,fc:2)
 # Breakdown: 0 tried, 12 available, 17 total, 3 on cooldown, 2 fair-cycle excluded
 ```
 
@@ -830,11 +829,11 @@ CUSTOM_CAP_{PROVIDER}_T{TIER}_{MODEL_OR_GROUP}=<value>
 CUSTOM_CAP_COOLDOWN_{PROVIDER}_T{TIER}_{MODEL_OR_GROUP}=<mode>:<value>
 
 # Examples
-CUSTOM_CAP_ANTIGRAVITY_T2_CLAUDE=100
-CUSTOM_CAP_COOLDOWN_ANTIGRAVITY_T2_CLAUDE=quota_reset
+CUSTOM_CAP_ANTIGRAVITY_T2_G3_PRO=100
+CUSTOM_CAP_COOLDOWN_ANTIGRAVITY_T2_G3_PRO=quota_reset
 
-CUSTOM_CAP_ANTIGRAVITY_T3_CLAUDE=30
-CUSTOM_CAP_COOLDOWN_ANTIGRAVITY_T3_CLAUDE=offset:3600
+CUSTOM_CAP_ANTIGRAVITY_T3_G3_PRO=30
+CUSTOM_CAP_COOLDOWN_ANTIGRAVITY_T3_G3_PRO=offset:3600
 ```
 
 **Cap Values:**
@@ -965,17 +964,17 @@ The proxy accepts both Anthropic and OpenAI authentication styles:
 
 ### 3.5. Antigravity (`antigravity_provider.py`)
 
-The most sophisticated provider implementation, supporting Google's internal Antigravity API for Gemini 3 and Claude models (including **Claude Opus 4.5**, Anthropic's most powerful model).
+The most sophisticated provider implementation, supporting Google's internal Antigravity API for Gemini 3 and Gemini 2.5 models. It does not serve Claude or GPT models; see [Upstream Policy](README.md#upstream-policy).
 
 #### Architecture
 
 - **Unified Streaming/Non-Streaming**: Single code path handles both response types with optimal transformations
 - **Thought Signature Caching**: Server-side caching of encrypted signatures for multi-turn Gemini 3 conversations
-- **Model-Specific Logic**: Automatic configuration based on model type (Gemini 3, Claude Sonnet, Claude Opus)
+- **Model-Specific Logic**: Automatic configuration based on model type (Gemini 3, Gemini 2.5)
 - **Credential Prioritization**: Automatic tier detection with paid credentials prioritized over free (paid tier resets every 5 hours, free tier resets weekly)
 - **Sequential Rotation Mode**: Default rotation mode is sequential (use credentials until exhausted) to maximize thought signature cache hits
 - **Per-Model Quota Tracking**: Each model tracks independent usage windows with authoritative reset timestamps from quota errors
-- **Quota Groups**: Models that share quota limits are grouped together (Claude/GPT-OSS share quota, Gemini 3 Pro variants share quota, Gemini 2.5 Flash variants share quota)
+- **Quota Groups**: Models that share quota limits are grouped together (Gemini 3 Pro variants share quota, Gemini 2.5 Flash variants share quota)
 - **Priority Multipliers**: Paid tier credentials get higher concurrency limits (Priority 1: 5x, Priority 2: 3x, Priority 3+: 2x in sequential mode)
 - **Quota Baseline Tracking**: Background job fetches quota status from API to provide accurate remaining quota estimates
 - **TransientQuotaError Handling**: Bare 429 responses (without retry info) are retried internally before credential rotation
@@ -1004,26 +1003,10 @@ The most sophisticated provider implementation, supporting Google's internal Ant
 - Configurable thinking budget, no name change required
 - Shares quota with Flash variants
 
-**Claude Opus 4.5:**
-- Anthropic's most powerful model, now available via Antigravity proxy
-- **Always uses thinking variant** - `claude-opus-4-5-thinking` is the only available variant (non-thinking version doesn't exist)
-- Uses `thinkingBudget` parameter for extended thinking control (-1 for auto, 0 to disable, or specific token count)
-- Full support for tool use with schema cleaning
-- Same thinking preservation and sanitization features as Sonnet
-- Increased default max output tokens to 64000 to accommodate thinking output
-
-**Claude Sonnet 4.5:**
-- Proxied through Antigravity API
-- **Supports both thinking and non-thinking modes**:
-  - With `reasoning_effort`: Uses `claude-sonnet-4-5-thinking` variant with `thinkingBudget`
-  - Without `reasoning_effort`: Uses standard `claude-sonnet-4-5` variant
-- **Thinking Preservation**: Caches thinking content using composite keys (tool_call_id + text_hash)
-- **Schema Cleaning**: Removes unsupported properties (`$schema`, `additionalProperties`, `const` → `enum`)
-- **Parallel Tool Usage Instruction**: Automatic instruction injection to encourage parallel tool calls (enabled by default for Claude)
-
-**GPT-OSS 120B Medium:**
-- OpenAI-compatible model available via Antigravity
-- Shares quota with Claude models (Claude/GPT-OSS quota group)
+**Claude and GPT (refused):**
+- Antigravity is a Google upstream, so closed Anthropic and OpenAI models are refused with `closed_model_wrong_vendor`, HTTP 400 and no upstream call. Use the `anthropic` or `openai` provider. See [Upstream Policy](README.md#upstream-policy).
+- `gpt-oss-120b-medium` is open weight, so the policy allows it, but it is not in the provider's default model list.
+- The provider still contains Claude-specific code and settings. No request reaches them while the policy applies.
 
 #### Base URL Fallback
 
@@ -1077,7 +1060,9 @@ ANTIGRAVITY_QUOTA_REFRESH_INTERVAL=300  # Background quota refresh interval in s
 
 #### Claude Extended Thinking Sanitization
 
-The provider now includes robust automatic sanitization for Claude's extended thinking mode, handling all common error scenarios with conversation history.
+> **Not reachable:** `antigravity/claude-*` requests are refused before they get here (see [Upstream Policy](README.md#upstream-policy)). This section describes code that is still in the provider.
+
+The provider includes robust automatic sanitization for Claude's extended thinking mode, handling all common error scenarios with conversation history.
 
 **Problem**: Claude's extended thinking API requires strict consistency in thinking blocks:
 - If thinking is enabled, the final assistant turn must start with a thinking block
@@ -1293,19 +1278,19 @@ Models that share the same quota limits can be grouped:
 **Configuration**:
 ```env
 # Models in a group share quota/cooldown timing
-QUOTA_GROUPS_ANTIGRAVITY_CLAUDE="claude-sonnet-4-5,claude-sonnet-4-5-thinking,claude-opus-4-5,claude-opus-4-5-thinking,gpt-oss-120b-medium"
+QUOTA_GROUPS_GEMINI_CLI_PRO="gemini-2.5-pro,gemini-3-pro-preview"
 QUOTA_GROUPS_ANTIGRAVITY_GEMINI_3_PRO="gemini-3-pro-high,gemini-3-pro-low,gemini-3-pro-preview"
 QUOTA_GROUPS_ANTIGRAVITY_GEMINI_2_5_FLASH="gemini-2.5-flash,gemini-2.5-flash-thinking,gemini-2.5-flash-lite"
 
 # To disable a default group:
-QUOTA_GROUPS_ANTIGRAVITY_CLAUDE=""
+QUOTA_GROUPS_GEMINI_CLI_PRO=""
 ```
 
 **Default Quota Groups (Antigravity)**:
 
 | Group Name | Models | Shared Quota |
 |------------|--------|--------------|
-| `claude` | claude-sonnet-4-5, claude-sonnet-4-5-thinking, claude-opus-4-5, claude-opus-4-5-thinking, gpt-oss-120b-medium | Yes (Claude and GPT-OSS share quota) |
+| `claude` | claude-sonnet-4-5, claude-sonnet-4-5-thinking, claude-opus-4-5, claude-opus-4-5-thinking, gpt-oss-120b-medium | Yes, but the policy refuses every Claude member, so only `gpt-oss-120b-medium` can use it |
 | `gemini-3-pro` | gemini-3-pro-high, gemini-3-pro-low, gemini-3-pro-preview | Yes |
 | `gemini-2.5-flash` | gemini-2.5-flash, gemini-2.5-flash-thinking, gemini-2.5-flash-lite | Yes |
 

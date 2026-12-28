@@ -63,7 +63,10 @@ PROXY_API_KEY="my-super-secret-proxy-key"
 GEMINI_API_KEY_1="your-gemini-key-here"
 GEMINI_API_KEY_2="another-gemini-key"
 
-OPENROUTER_API_KEY_1="your-openrouter-key"
+# OpenRouter is metered and refused unless ALLOW_METERED_OPENROUTER=1.
+# It never serves closed OpenAI, Anthropic or Google models.
+#ALLOW_METERED_OPENROUTER=1
+#OPENROUTER_API_KEY_1="your-openrouter-key"
 ```
 
     - Supported providers: Check LiteLLM docs for a full list and specifics (e.g., GEMINI, OPENROUTER, NVIDIA_NIM).
@@ -85,7 +88,8 @@ The Antigravity provider requires OAuth2 authentication similar to Gemini CLI. I
 
 - Gemini 2.5 models (Pro/Flash)
 - Gemini 3 models (Pro/Image-preview) - **requires paid-tier Google Cloud project**
-- Claude Sonnet 4.5 via Google's Antigravity proxy
+
+It does not serve Claude or GPT models. Those requests are refused with `closed_model_wrong_vendor`; use the `anthropic` or `openai` provider instead. See [Upstream Policy](README.md#upstream-policy).
 
 **Setting up Antigravity locally:**
 
